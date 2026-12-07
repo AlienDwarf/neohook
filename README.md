@@ -79,7 +79,7 @@ Writing a `JMP` patch is a few lines of assembly - doing it safely in a live, mu
 
 ```toml
 [dependencies]
-neohook = "0.16.0"
+neohook = "0.17.0"
 ```
 
 ---
