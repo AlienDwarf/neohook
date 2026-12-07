@@ -3,23 +3,23 @@
 
 #![cfg(windows)]
 
-//! An open transaction - tracked threads, not yet committed - must not block
-//! code writes made by other threads outside it.
+//! An open transaction - set up, not yet committed - must not block other
+//! threads: neither their commits nor the code writes they make outside a
+//! transaction.
 //!
-//! The transaction lock is held from the first `update_thread` until the
-//! commit, and the caller may do anything in between, including waiting for
-//! another thread or loading a library. If every enable, disable, unhook or
-//! drop also waited for that lock, a thread that opens a transaction and joins
-//! a thread that drops a hook would deadlock, and so would a
-//! `DLL_PROCESS_DETACH` teardown under the loader lock against a transaction
-//! that is loading a library. Only the short patch phase of a commit may hold
-//! up other writers.
+//! The caller may do anything between `begin` and `commit`, including waiting
+//! for another thread or loading a library. If the open transaction held a
+//! lock that a commit, enable, disable, unhook or drop also needs, a thread
+//! that opens a transaction and joins a thread that drops a hook would
+//! deadlock, and so would a `DLL_PROCESS_DETACH` teardown under the loader
+//! lock against a transaction that is loading a library. Only a running
+//! commit may hold up other writers.
 
 use neohook::{DelayHook, DetourTransaction, Int3Hook};
 use std::hint::black_box;
 use std::sync::mpsc;
 use std::time::Duration;
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 
 const WAIT: Duration = Duration::from_secs(5);
 
@@ -43,6 +43,16 @@ extern "system" fn int3_detour(x: u32) -> u32 {
     black_box(x).wrapping_add(200)
 }
 
+#[inline(never)]
+extern "system" fn pending_target(x: u32) -> u32 {
+    black_box(x).wrapping_mul(7).wrapping_add(3)
+}
+
+#[inline(never)]
+extern "system" fn commit_target(x: u32) -> u32 {
+    black_box(x).wrapping_mul(9).wrapping_add(4)
+}
+
 /// Moves a hook to the writer thread. `Hook` is not `Send` because it holds
 /// raw code pointers, which have no thread affinity.
 struct Moved<T>(T);
@@ -52,6 +62,8 @@ unsafe impl<T> Send for Moved<T> {}
 /// and reports whether it finished without waiting for the commit.
 fn finishes_while_a_transaction_is_open(write: impl FnOnce() + Send + 'static) -> bool {
     let mut tx = DetourTransaction::begin();
+    tx.attach(pending_target as *mut u8, inline_detour as *const u8)
+        .expect("attach in the open transaction");
 
     let (done_tx, done_rx) = mpsc::channel();
     let writer = std::thread::spawn(move || {
@@ -64,6 +76,24 @@ fn finishes_while_a_transaction_is_open(write: impl FnOnce() + Send + 'static) -
     tx.abort();
     writer.join().expect("writer panicked");
     finished
+}
+
+#[test]
+fn a_commit_does_not_wait_for_an_open_transaction() {
+    let t = commit_target as *const () as usize;
+    let d = inline_detour as *const () as usize;
+    let (back_tx, back_rx) = mpsc::channel();
+    let committed = finishes_while_a_transaction_is_open(move || {
+        let mut tx = DetourTransaction::begin();
+        tx.attach(t as *mut u8, d as *const u8).expect("attach");
+        back_tx.send(Moved(tx.commit().expect("commit"))).unwrap();
+    });
+    let hooks: Moved<_> = back_rx.recv().expect("hooks returned");
+    assert!(committed, "a commit waited for an open transaction");
+    assert_eq!(commit_target(1), 101);
+    assert_eq!(pending_target(1), 10, "the aborted transaction left a hook");
+    drop(hooks);
+    assert_eq!(commit_target(1), 13);
 }
 
 #[test]
@@ -131,5 +161,16 @@ fn delay_hook_installs_when_its_module_loads_during_an_open_transaction() {
         delay.is_active(),
         "a delay hook stayed pending because a transaction was open while its module loaded"
     );
+
+    let module = unsafe { GetModuleHandleW(name.as_ptr()) };
+    let time = unsafe { GetProcAddress(module, c"timeGetTime".as_ptr().cast()) }
+        .expect("timeGetTime export");
+    let time: unsafe extern "system" fn() -> u32 = unsafe { std::mem::transmute(time) };
+    assert_eq!(unsafe { time() }, 0x5EED_0001, "the hook does not redirect");
     drop(delay);
+    assert_ne!(
+        unsafe { time() },
+        0x5EED_0001,
+        "the hook outlived its handle"
+    );
 }
