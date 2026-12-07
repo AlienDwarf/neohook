@@ -31,7 +31,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     });
 
     let mut tx = DetourTransaction::begin();
-    tx.update_all_threads();
 
     // One call: resolve kernel32!GetTickCount by name and queue the inline hook.
     let tramp = tx.attach_export(

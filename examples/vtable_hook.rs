@@ -20,7 +20,6 @@ fn main() {
     let mut vtable = [original_method as *mut u8];
 
     let mut tx = DetourTransaction::begin();
-    tx.update_all_threads();
 
     let original = tx
         .attach_vtable(vtable.as_mut_ptr(), 0, detour_method as *const u8)

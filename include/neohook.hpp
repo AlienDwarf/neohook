@@ -492,6 +492,23 @@ namespace neohook
         Transaction(Transaction &&) = delete;
         Transaction &operator=(Transaction &&) = delete;
 
+        /**
+         * @brief Chooses whether the commit suspends the other threads of the
+         * process while it patches code. It does by default.
+         *
+         * Pass false only when nothing else can run the code being patched.
+         */
+        void suspend_threads(bool suspend)
+        {
+            if (!tx_ || !detours_transaction_suspend_threads(tx_, suspend ? 1 : 0))
+            {
+                throw std::runtime_error("NeoHook: Failed to set thread suspension");
+            }
+        }
+
+        /**
+         * @brief Selects every other thread of the process, which is the default.
+         */
         void update_all_threads()
         {
             if (!tx_ || !detours_transaction_update_all_threads(tx_))
@@ -501,7 +518,8 @@ namespace neohook
         }
 
         /**
-         * @brief Opens, suspends, and tracks the thread identified by @p thread_id.
+         * @brief Adds the thread identified by @p thread_id to the threads the
+         * commit suspends, and limits the commit to the threads added this way.
          *
          * Note: this expects a Win32 thread ID, not a HANDLE.
          */

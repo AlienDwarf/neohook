@@ -97,7 +97,6 @@ fn reclaim_does_not_touch_the_heap_while_threads_are_suspended() {
 
     // Retire a trampoline so the next reclaim pass has work to do.
     let mut tx = DetourTransaction::begin();
-    tx.update_all_threads();
     tx.attach(reclaim_target as *mut u8, reclaim_detour as *const u8)
         .expect("attach");
     let hooks = tx.commit().expect("commit");

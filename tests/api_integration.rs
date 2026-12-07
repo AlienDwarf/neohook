@@ -89,6 +89,7 @@ fn ffi_get_original_ptr_returns_null_for_out_of_bounds_index() {
     }
 }
 #[test]
+#[allow(deprecated)]
 fn transaction_update_thread_accepts_current_thread() {
     let mut tx = DetourTransaction::begin();
 
@@ -97,6 +98,7 @@ fn transaction_update_thread_accepts_current_thread() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn transaction_update_thread_ignores_invalid_thread_id() {
     let mut tx = DetourTransaction::begin();
 
@@ -105,6 +107,7 @@ fn transaction_update_thread_ignores_invalid_thread_id() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn transaction_update_thread_fails_after_abort() {
     let mut tx = DetourTransaction::begin();
     tx.abort();

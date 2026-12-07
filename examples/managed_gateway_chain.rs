@@ -54,7 +54,6 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // First hook: compute -> detour_a
     let mut tx1 = TransactionCore::begin();
-    tx1.update_all_threads();
 
     let gateway_a = tx1.attach(compute as *mut u8, detour_a as *const u8)?;
     let hooks_a = tx1.commit()?;
@@ -67,7 +66,6 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // Second hook: hook the gateway returned by the first hook
     let mut tx2 = TransactionCore::begin();
-    tx2.update_all_threads();
 
     let gateway_b = tx2.attach(gateway_a, detour_b as *const u8)?;
     let hooks_b = tx2.commit()?;

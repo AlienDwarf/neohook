@@ -96,7 +96,6 @@ fn transaction_attach_hooks_real_code_when_target_is_import_thunk() -> Result<()
     assert_eq!(thunk(5), 12);
 
     let mut tx = DetourTransaction::begin();
-    tx.update_all_threads();
 
     let trampoline = tx.attach(page.ptr(), detour_target as *const u8)?;
     let mut hooks = tx.commit()?;

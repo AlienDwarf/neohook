@@ -27,7 +27,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
 
     let mut tx = TransactionCore::begin();
-    tx.update_all_threads();
 
     let trampoline = tx.attach(
         Sleep as *const () as *mut u8,

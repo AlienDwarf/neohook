@@ -77,7 +77,6 @@ fn main() {
 
     let module = main_module_name();
     let mut tx = DetourTransaction::begin();
-    tx.update_all_threads();
     let trampoline = tx
         .attach_pattern(&module, &signature, compute_detour as *const u8)
         .expect("attach_pattern should resolve and queue the hook");

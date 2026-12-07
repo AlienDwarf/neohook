@@ -80,7 +80,8 @@ pub use crate::signature::{
 };
 pub use crate::symbols::resolve_symbol;
 pub use crate::transaction::{
-    EatHook, Hook, IatHook, InlineHook, JumpType, TransactionCore, VtableHook, VtableInstanceHook,
+    EatHook, Hook, IatHook, InlineHook, JumpType, Threads, TransactionCore, VtableHook,
+    VtableInstanceHook,
 };
 pub use crate::veh::{VehHook, VehHookError};
 pub use crate::vtable::VTableHookError;
@@ -146,6 +147,17 @@ pub enum DetourError {
         /// The underlying error that caused the failure.
         source: Box<DetourError>,
     },
+    /// The context of a suspended thread could not be read, so the commit
+    /// cannot tell whether that thread is inside the code it is about to
+    /// patch. Nothing was written. This can be transient; committing again,
+    /// or with [`Threads::None`], is up to the caller.
+    ThreadContextUnavailable {
+        /// Win32 ID of the thread that could not be read.
+        thread_id: u32,
+    },
+    /// More threads started while the commit was suspending the process than
+    /// it had reserved room for. Nothing was written.
+    ThreadsNotFrozen,
 }
 
 impl fmt::Display for DetourError {
@@ -168,6 +180,12 @@ impl fmt::Display for DetourError {
                 f,
                 "commit failed at {kind} hook #{index} (rolled back): {source}"
             ),
+            Self::ThreadContextUnavailable { thread_id } => {
+                write!(f, "Could not read the context of thread {thread_id}")
+            }
+            Self::ThreadsNotFrozen => {
+                write!(f, "Threads kept starting while the process was suspended")
+            }
         }
     }
 }
@@ -222,7 +240,6 @@ impl std::error::Error for DetourError {
 macro_rules! detour_inline {
     ($target:expr, $detour:expr) => {{
         let mut session = $crate::DetourTransaction::begin();
-        session.update_all_threads();
         match session.attach($target as *mut u8, $detour as *const u8) {
             Ok(_) => session.commit(),
             Err(e) => Err(e),
@@ -257,7 +274,6 @@ macro_rules! detour_inline {
 macro_rules! detour_helper {
     ($name:ident, $target:expr, $detour:expr, $sig:ty) => {{
         let mut session = $crate::DetourTransaction::begin();
-        session.update_all_threads();
 
         match session.attach($target as *mut u8, $detour as *const u8) {
             Ok(tramp) => {
@@ -397,7 +413,6 @@ macro_rules! detour_closure {
             ::std::result::Result::Err($crate::DetourError::InvalidParameter)
         } else {
             let mut __session = $crate::DetourTransaction::begin();
-            __session.update_all_threads();
             match __session.attach(__target, __shim as *const u8) {
                 ::std::result::Result::Ok(__tramp) => {
                     // Publish before the commit patches the target, so the first

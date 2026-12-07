@@ -79,7 +79,6 @@ fn race_against(background: fn()) {
             break;
         }
         let mut tx = DetourTransaction::begin();
-        tx.update_all_threads();
         tx.attach(target, detour as *const u8)
             .expect("attach scratch target");
         let hooks = tx.commit().expect("commit scratch target");
@@ -233,6 +232,10 @@ fn failed_eat_write_releases_its_stub_after_resume() {
     run_in_child("failed_eat_write_releases_its_stub_after_resume", || {
         let module = read_only_module();
         let mut tx = crate::transaction::TransactionCore::begin();
+        // A commit suspends threads only if it writes code, which the EAT
+        // hook alone does not.
+        tx.attach(scratch_function(), detour as *const u8)
+            .expect("attach scratch target");
         // Below the module base, so the slot cannot encode it and a stub is built.
         tx.attach_eat(module, "Fake", 0x10 as *const u8)
             .expect("attach_eat on the read-only module");
@@ -251,7 +254,7 @@ fn failed_eat_write_releases_its_stub_after_resume() {
             std::thread::yield_now();
         }
 
-        tx.update_thread(holder_tid).expect("track holder");
+        tx.threads(crate::Threads::Only(vec![holder_tid]));
         let err = tx.commit().expect_err("the slot write must fail");
         assert!(
             matches!(

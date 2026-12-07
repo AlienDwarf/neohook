@@ -118,7 +118,6 @@ fn scenario() {
     }
 
     let mut tx = DetourTransaction::begin();
-    tx.update_all_threads();
     tx.attach(
         deep_target as *const () as *mut u8,
         deep_detour as *const () as *const u8,

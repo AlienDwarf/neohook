@@ -27,7 +27,6 @@ fn second_detour(value: i32) -> i32 {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut attach_tx = DetourTransaction::begin();
-    attach_tx.update_all_threads();
     attach_tx.attach(first_target as *mut u8, first_detour as *const u8)?;
     attach_tx.attach(second_target as *mut u8, second_detour as *const u8)?;
     let mut hooks = attach_tx.commit()?;
@@ -39,7 +38,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
 
     let mut detach_tx = DetourTransaction::begin();
-    detach_tx.update_all_threads();
     detach_tx.detach(&mut hooks[0])?;
     detach_tx.commit()?;
 

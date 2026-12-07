@@ -11,13 +11,24 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext, SetThreadContext};
 use windows_sys::Win32::System::Threading::*;
 
-/// Stack slots per tracked thread a commit reserves for redirected return
+/// Stack slots per suspended thread a commit reserves for redirected return
 /// addresses, before any thread is suspended. A commit needing more fails.
 const STACK_REDIRECTS_PER_THREAD: usize = 512;
 
 /// Upper bound on the stack bytes read per thread when redirecting return
 /// addresses.
 const MAX_STACK_SCAN_BYTES: usize = 32 * 1024 * 1024;
+
+/// Handle slots a commit reserves for threads that start after it listed the
+/// threads of the process. A commit that finds more of them fails.
+const NEW_THREAD_SLACK: usize = 64;
+
+/// Access a commit needs on a thread to suspend, read and redirect it.
+const THREAD_ACCESS: u32 =
+    THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_QUERY_INFORMATION;
+
+/// `STILL_ACTIVE`, the exit code of a thread that has not exited yet.
+const THREAD_STILL_ACTIVE: u32 = 259;
 
 #[cfg(target_arch = "x86_64")]
 const CONTEXT_FLAGS: u32 = windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_ALL_AMD64;
@@ -38,6 +49,26 @@ const MANAGED_GATEWAY_LEN: usize = 5;
 pub enum JumpType {
     Relative5,
     Absolute14,
+}
+
+/// Which threads [`TransactionCore::commit`] suspends while it patches code.
+///
+/// Threads are suspended only for a commit that writes code: one that installs
+/// an inline hook or detaches a hook. IAT, EAT and VTable hooks replace a
+/// single pointer and need no suspension.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Threads {
+    /// Every other thread of the process, listed when the commit starts.
+    /// Threads that start while the commit is suspending are picked up too.
+    #[default]
+    All,
+    /// No thread. The caller guarantees that nothing else runs the code being
+    /// patched, e.g. because the hooks are installed before other threads
+    /// start or before the target module can be called.
+    None,
+    /// Only the threads with these Win32 thread IDs. The calling thread and
+    /// IDs that cannot be opened are ignored.
+    Only(Vec<u32>),
 }
 
 #[derive(Debug)]
@@ -693,19 +724,24 @@ enum DebugEvent {
 const DEBUG_EVENT_CAPACITY: usize = 512;
 
 pub struct TransactionCore {
-    // Threads tracked by `update_thread`. They are opened right away but only
-    // suspended by `commit`, see `suspend_threads`.
+    // Which threads the commit suspends.
+    selection: Threads,
+    // Set by the deprecated `update_all_threads`, so a later `update_thread`
+    // does not narrow the selection.
+    all_requested: bool,
+    // Threads opened by `commit`, with their IDs at the same index.
     threads: Vec<HANDLE>,
+    thread_ids: Vec<u32>,
     // Whether every handle in `threads` is currently suspended by us.
     threads_suspended: bool,
     pending_hooks: Vec<PendingHook>,
     is_pending: bool,
     redirected_threads: Vec<(HANDLE, u64)>, // for safety, we store the original RIP of redirected threads so we can restore it if needed
     redirected_stacks: Vec<(HANDLE, usize, usize)>, // for safety, we store the original stack pointer and size of redirected threads so we can restore it if needed
-    // Process-wide transaction lock guard. Held from the first thread
-    // suspension (or the start of commit) until threads are resumed, so two
-    // transactions on different threads cannot suspend each other or patch
-    // code concurrently. `None` while the transaction holds no lock.
+    // Process-wide transaction lock guard. Held from the start of commit
+    // until threads are resumed, so two transactions on different threads
+    // cannot suspend each other or patch code concurrently. `None` while the
+    // transaction holds no lock.
     global_lock: Option<TransactionGuard>,
     // Diagnostics captured while threads may be suspended, flushed once they are
     // resumed. See `DebugEvent` for why nothing is formatted in the window.
@@ -725,7 +761,10 @@ impl TransactionCore {
     /// is dropped while still pending.
     pub fn begin() -> Self {
         Self {
+            selection: Threads::All,
+            all_requested: false,
             threads: Vec::new(),
+            thread_ids: Vec::new(),
             threads_suspended: false,
             pending_hooks: Vec::new(),
             is_pending: true,
@@ -755,63 +794,50 @@ impl TransactionCore {
         }
     }
 
-    /// Opens and tracks the thread identified by `thread_id`. The thread is
-    /// suspended while [`Self::commit`] patches code and resumed afterwards.
+    /// Selects the threads [`Self::commit`] suspends while it patches code.
+    /// The default is [`Threads::All`]. Has no effect once the transaction is
+    /// finished.
+    pub fn threads(&mut self, threads: Threads) {
+        if self.is_pending {
+            self.selection = threads;
+            self.all_requested = false;
+        }
+    }
+
+    /// Adds the thread identified by `thread_id` to the threads the commit
+    /// suspends, and limits the commit to the threads added this way.
     ///
     /// Note: `thread_id` must be a Win32 thread ID, not a `HANDLE`.
     ///
-    /// NeoHook opens the thread handle internally and owns it for the remainder of the transaction.
-    ///
-    /// The calling thread is ignored and will never be suspended. Invalid or
-    /// inaccessible thread IDs are also ignored so they do not abort the
-    /// transaction.
+    /// The calling thread is never suspended. IDs that cannot be opened when
+    /// the commit runs are ignored.
     ///
     /// # Errors
     ///
     /// Returns `Err(DetourError::NotStarted)` if the transaction is no longer
     /// pending.
+    #[deprecated(since = "0.17.0", note = "use `threads(Threads::Only(..))`")]
     pub fn update_thread(&mut self, thread_id: u32) -> Result<(), DetourError> {
         if !self.is_pending {
             return Err(DetourError::NotStarted);
         }
-        unsafe {
-            if thread_id == 0 || thread_id == GetCurrentThreadId() {
-                return Ok(());
-            }
-
-            let access_flags = THREAD_SUSPEND_RESUME
-                | THREAD_GET_CONTEXT
-                | THREAD_SET_CONTEXT
-                | THREAD_QUERY_INFORMATION;
-
-            let h_thread = OpenThread(access_flags, 0, thread_id);
-            if h_thread.is_null() {
-                // Ignore invalid thread IDs or inaccessible threads
-                return Ok(());
-            }
-
-            // Take the process-wide lock before any thread can be suspended, so
-            // a concurrent transaction can never freeze the thread that holds
-            // the lock (which would deadlock).
-            self.acquire_global_lock();
-
-            self.threads.push(h_thread);
-            Ok(())
+        match &mut self.selection {
+            Threads::Only(ids) => ids.push(thread_id),
+            _ if self.all_requested => {}
+            selection => *selection = Threads::Only(vec![thread_id]),
         }
+        Ok(())
     }
 
-    /// Tracks all threads in the current process except the calling thread, so
-    /// [`Self::commit`] suspends them while it patches code.
-    ///
-    /// Thread IDs are collected, then each thread is opened internally. Threads
-    /// that cannot be opened or suspended are skipped so that a single
-    /// inaccessible thread does not abort the transaction.
+    /// Selects every other thread of the process, which is the default.
+    #[deprecated(
+        since = "0.17.0",
+        note = "commit suspends all threads by default; use `threads` to change that"
+    )]
     pub fn update_all_threads(&mut self) {
-        let thread_ids = crate::threads::ThreadEnumerator::enumerate_process_threads();
-        for tid in thread_ids {
-            // Ignore per-thread failures so one inaccessible thread does not
-            // abort the whole transaction.
-            let _ = self.update_thread(tid);
+        if self.is_pending {
+            self.selection = Threads::All;
+            self.all_requested = true;
         }
     }
 
@@ -1479,34 +1505,32 @@ impl TransactionCore {
 
     // Commits the current detour transaction and returns the installed hooks.
     ///
-    /// Pending inline hooks are installed after tracked threads have been checked
-    /// and, if necessary, redirected from the overwritten instruction range to the
+    /// A commit that writes code first suspends the threads selected with
+    /// [`Self::threads`], by default every other thread of the process. Pending
+    /// inline hooks are installed after those threads have been checked and, if
+    /// necessary, redirected from the overwritten instruction range to the
     /// trampoline. Pending IAT hooks are then applied by replacing the matching
     /// import entry with the detour function.
     ///
     /// If any step fails, all hooks installed during this call are rolled back and
-    /// tracked threads are resumed before returning the error.
+    /// the suspended threads are resumed before returning the error.
     ///
     /// # Errors
     ///
     /// - `DetourError::NotStarted` if the transaction is no longer pending.
+    /// - `DetourError::ThreadContextUnavailable` if a suspended thread cannot
+    ///   be read, and `DetourError::ThreadsNotFrozen` if threads kept starting
+    ///   while the process was being suspended. Nothing was written.
     /// - Any error produced while redirecting threads or applying hooks.
     ///
-    /// On success, all tracked threads are resumed and the transaction is finalized.
+    /// On success, all suspended threads are resumed and the transaction is finalized.
     pub fn commit(&mut self) -> Result<Vec<Hook>, DetourError> {
         if !self.is_pending {
             return Err(DetourError::NotStarted);
         }
 
-        // Serialize the patch phase against other transactions. If threads were
-        // tracked earlier this is a no-op, since the lock is already held.
+        // Serialize the patch phase against other transactions.
         self.acquire_global_lock();
-
-        #[cfg(feature = "debug-log")]
-        self.record_debug(DebugEvent::CommitStart {
-            hooks: self.pending_hooks.len(),
-            threads: self.threads.len(),
-        });
 
         // Suspend window rule: between `suspend_threads` and the resume, a
         // suspended thread may own the heap lock or one of neohook's own mutexes
@@ -1574,13 +1598,37 @@ impl TransactionCore {
 
         let mut installed: Vec<Hook> = Vec::with_capacity(pending.len());
         let mut detached: Vec<AppliedDetach> = Vec::with_capacity(detach_count);
+
+        // Only code writes need the other threads out of the way; a table hook
+        // replaces one pointer. The threads are listed here rather than when
+        // they were selected, so the list is as fresh as it can be.
+        let writes_code = inline_count > 0 || detach_count > 0;
+        if writes_code {
+            self.open_threads();
+        }
+        // Looked up before the code lock is taken: a first lookup takes the
+        // loader lock.
+        let next_thread = if writes_code && self.selection == Threads::All {
+            crate::threads::nt_get_next_thread()
+        } else {
+            None
+        };
+
+        #[cfg(feature = "debug-log")]
+        self.record_debug(DebugEvent::CommitStart {
+            hooks: pending.len(),
+            threads: self.threads.len(),
+        });
+
         if inline_count > 0 {
             // An instruction pointer or stack slot is redirected at most once:
             // afterwards it points into a fresh trampoline, which no other hook
-            // in this commit can target.
-            self.redirected_threads.reserve(self.threads.len());
+            // in this commit can target. Sized by capacity, which includes the
+            // room for threads that are still to be picked up.
+            let threads = self.threads.capacity();
+            self.redirected_threads.reserve(threads);
             self.redirected_stacks
-                .reserve(self.threads.len() * STACK_REDIRECTS_PER_THREAD);
+                .reserve(threads * STACK_REDIRECTS_PER_THREAD);
         }
         crate::cfg::prepare();
 
@@ -1634,6 +1682,14 @@ impl TransactionCore {
         let freeze_guard = crate::threads::hold_freeze_lock();
 
         self.suspend_threads();
+
+        // Nothing is written until every thread is suspended and readable.
+        if let Err(e) = self.settle_threads(next_thread) {
+            self.cleanup_threads();
+            drop(freeze_guard);
+            drop(code_guard);
+            return Err(e);
+        }
 
         let mut failure = None;
         for (index, hook) in pending.iter_mut().enumerate() {
@@ -1821,9 +1877,8 @@ impl TransactionCore {
     /// Returns `Err(DetourError::RelocationFailed)` if the thread context could be
     /// updated after modifying the instruction pointer.
     ///
-    /// If the thread context cannot be read via `GetThreadContext`, the function
-    /// does **not** fail and instead returns `Ok(())`, treating the thread as
-    /// skipped.
+    /// Returns `Err(DetourError::ThreadContextUnavailable)` if the thread
+    /// context cannot be read via `GetThreadContext`.
     ///
     /// # Notes
     ///
@@ -1850,8 +1905,12 @@ impl TransactionCore {
             if GetThreadContext(h_thread, context) == 0 {
                 #[cfg(feature = "debug-log")]
                 self.record_debug(DebugEvent::ContextReadFailed { thread: h_thread });
-                // Skip if we can't get the context
-                return Ok(());
+                // The commit read every thread before its first write, so this
+                // is not expected. Without the context the thread may sit in
+                // the bytes about to be overwritten.
+                return Err(DetourError::ThreadContextUnavailable {
+                    thread_id: GetThreadId(h_thread),
+                });
             }
 
             #[cfg(feature = "debug-log")]
@@ -1988,8 +2047,8 @@ impl TransactionCore {
 
     /// Aborts the transaction and discards all pending hooks.
     ///
-    /// Any tracked threads are resumed and all temporary transaction state is
-    /// cleared. Calling this on a finished transaction has no effect.
+    /// All temporary transaction state is cleared. Calling this on a finished
+    /// transaction has no effect.
     pub fn abort(&mut self) {
         if !self.is_pending {
             return;
@@ -2133,14 +2192,43 @@ impl TransactionCore {
         }
     }
 
-    /// Suspends every tracked thread, dropping the ones that cannot be
+    /// Opens the selected threads. Runs before anything is suspended, so it
+    /// may allocate. The calling thread is left out, as are threads that
+    /// cannot be opened, e.g. because they exited meanwhile.
+    fn open_threads(&mut self) {
+        let (ids, slack) = match &self.selection {
+            Threads::None => return,
+            Threads::All => (
+                crate::threads::ThreadEnumerator::enumerate_process_threads(),
+                NEW_THREAD_SLACK,
+            ),
+            Threads::Only(ids) => (ids.clone(), 0),
+        };
+
+        self.threads.reserve(ids.len() + slack);
+        self.thread_ids.reserve(ids.len() + slack);
+        let current = unsafe { GetCurrentThreadId() };
+        for tid in ids {
+            if tid == 0 || tid == current || self.thread_ids.contains(&tid) {
+                continue;
+            }
+            let h_thread = unsafe { OpenThread(THREAD_ACCESS, 0, tid) };
+            if h_thread.is_null() {
+                continue;
+            }
+            self.threads.push(h_thread);
+            self.thread_ids.push(tid);
+        }
+    }
+
+    /// Suspends every opened thread, dropping the ones that cannot be
     /// suspended (e.g. because they already exited).
     ///
-    /// Suspension is deferred from [`Self::update_thread`] to the commit so the
-    /// frozen window covers only the patching itself: anything that runs while
-    /// other threads are suspended must not allocate or take a lock one of them
-    /// might hold, and `attach` and the caller's own code between `update_thread`
-    /// and `commit` cannot promise that.
+    /// Threads are suspended by the commit rather than when they are selected,
+    /// so the frozen window covers only the patching itself: anything that runs
+    /// while other threads are suspended must not allocate or take a lock one
+    /// of them might hold, and `attach` and the caller's own code before the
+    /// commit cannot promise that.
     fn suspend_threads(&mut self) {
         if self.threads_suspended {
             return;
@@ -2152,6 +2240,7 @@ impl TransactionCore {
                 unsafe { CloseHandle(h) };
                 // Removing in place never reallocates.
                 self.threads.swap_remove(i);
+                self.thread_ids.swap_remove(i);
             } else {
                 i += 1;
             }
@@ -2159,7 +2248,101 @@ impl TransactionCore {
         self.threads_suspended = true;
     }
 
-    /// Resumes the tracked threads if they are suspended, keeping the handles
+    /// Brings the suspended set to rest before the first write: suspends the
+    /// threads that started since they were listed, then reads every thread
+    /// once. `SuspendThread` returns before its target has stopped; reading
+    /// the context waits for that.
+    ///
+    /// Runs inside the suspend window and allocates nothing.
+    fn settle_threads(
+        &mut self,
+        next_thread: Option<crate::threads::NtGetNextThreadFn>,
+    ) -> Result<(), DetourError> {
+        if let Some(next_thread) = next_thread
+            && !self.suspend_new_threads(next_thread)
+        {
+            return Err(DetourError::ThreadsNotFrozen);
+        }
+
+        let mut i = 0;
+        while i < self.threads.len() {
+            let h = self.threads[i];
+            if unsafe { context_readable(h) } {
+                i += 1;
+            } else if unsafe { thread_has_exited(h) } {
+                // It can run no code any more. Left in the list, its failing
+                // read would abort the commit later.
+                unsafe {
+                    ResumeThread(h);
+                    CloseHandle(h);
+                }
+                self.threads.swap_remove(i);
+                self.thread_ids.swap_remove(i);
+            } else {
+                return Err(DetourError::ThreadContextUnavailable {
+                    thread_id: self.thread_ids[i],
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Suspends the threads that are not in the list yet, walking the process
+    /// until a full walk finds none. Every thread that could start another one
+    /// is suspended by then.
+    ///
+    /// Returns `false` if more threads turned up than room was reserved for.
+    fn suspend_new_threads(&mut self, next_thread: crate::threads::NtGetNextThreadFn) -> bool {
+        unsafe {
+            let process = GetCurrentProcess();
+            let current = GetCurrentThreadId();
+
+            loop {
+                let mut found_new = false;
+                // The handle the walk continues from, closed once the walk has
+                // moved on unless the list took it over.
+                let mut cursor: HANDLE = std::ptr::null_mut();
+                let mut cursor_listed = false;
+
+                loop {
+                    let mut found: HANDLE = std::ptr::null_mut();
+                    let status = next_thread(process, cursor, THREAD_ACCESS, 0, 0, &mut found);
+                    if !cursor.is_null() && !cursor_listed {
+                        CloseHandle(cursor);
+                    }
+                    if status != 0 || found.is_null() {
+                        break;
+                    }
+                    cursor = found;
+                    cursor_listed = false;
+
+                    let tid = GetThreadId(found);
+                    if tid == 0 || tid == current || self.thread_ids.contains(&tid) {
+                        continue;
+                    }
+                    // Growing the list here would allocate.
+                    if self.threads.len() == self.threads.capacity() {
+                        CloseHandle(found);
+                        return false;
+                    }
+                    // Treated like a listed thread that cannot be suspended.
+                    if SuspendThread(found) == u32::MAX {
+                        continue;
+                    }
+                    self.threads.push(found);
+                    self.thread_ids.push(tid);
+                    cursor_listed = true;
+                    found_new = true;
+                }
+
+                if !found_new {
+                    return true;
+                }
+            }
+        }
+    }
+
+    /// Resumes the opened threads if they are suspended, keeping the handles
     /// and the transaction lock.
     fn resume_threads(&mut self) {
         if self.threads_suspended {
@@ -2176,6 +2359,7 @@ impl TransactionCore {
             unsafe { CloseHandle(h) };
         }
         self.threads.clear();
+        self.thread_ids.clear();
         // All threads have been resumed; release the process-wide transaction
         // lock (if this transaction holds it) so another transaction can run.
         self.global_lock = None;
@@ -2258,10 +2442,10 @@ impl TransactionCore {
             }
         );
 
-        println!("Threads ({}):", self.threads.len());
-        for &h in &self.threads {
-            let tid = unsafe { windows_sys::Win32::System::Threading::GetThreadId(h) };
-            println!("  [Thread] TID: {} (Handle: {:?})", tid, h);
+        match &self.selection {
+            Threads::All => println!("Threads: all, listed by the commit"),
+            Threads::None => println!("Threads: none"),
+            Threads::Only(ids) => println!("Threads: {:?}", ids),
         }
 
         println!("Planned Hooks ({}):", self.pending_hooks.len());
@@ -2484,9 +2668,9 @@ impl Drop for TransactionCore {
 /// NeoHook serializes transactions so concurrent transactions on different
 /// threads cannot suspend each other or patch overlapping code at the same
 /// time. This mirrors the "one transaction at a time" model used by Microsoft
-/// Detours. It is held from the first tracked thread until the commit or abort,
-/// so code that is not itself a transaction never waits for it: writers outside
-/// a transaction only take [`CODE_LOCK`].
+/// Detours. It is held for the length of a commit, and code that is not itself
+/// a transaction never waits for it: writers outside a transaction only take
+/// [`CODE_LOCK`].
 ///
 /// Lock order: this lock, then the delay-hook manager, then [`CODE_LOCK`],
 /// then any other crate mutex (gateway registry, stub quarantine, INT3 slot
@@ -2640,6 +2824,25 @@ pub(crate) fn try_lock_transaction() -> Option<TransactionGuard> {
         Err(std::sync::TryLockError::Poisoned(poisoned)) => {
             Some(TransactionGuard::new(poisoned.into_inner()))
         }
+    }
+}
+
+/// Whether the context of the suspended thread `h_thread` can be read.
+unsafe fn context_readable(h_thread: HANDLE) -> bool {
+    #[repr(align(16))]
+    struct AlignedContext(CONTEXT);
+
+    unsafe {
+        let mut ctx: AlignedContext = std::mem::zeroed();
+        ctx.0.ContextFlags = CONTEXT_FLAGS;
+        GetThreadContext(h_thread, &mut ctx.0) != 0
+    }
+}
+
+unsafe fn thread_has_exited(h_thread: HANDLE) -> bool {
+    unsafe {
+        let mut code: u32 = 0;
+        GetExitCodeThread(h_thread, &mut code) != 0 && code != THREAD_STILL_ACTIVE
     }
 }
 

@@ -41,7 +41,6 @@ fn unhook_restores_each_page_protection() {
         std::ptr::copy_nonoverlapping([0x31u8, 0xC0, 0xC3].as_ptr(), target.add(20), 3);
 
         let mut tx = DetourTransaction::begin();
-        tx.update_all_threads();
         tx.attach(target, detour as *const u8).expect("attach");
         let hooks = tx.commit().expect("commit");
 

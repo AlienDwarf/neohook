@@ -506,7 +506,6 @@ fn ensure_ldr_hook(mgr: &mut DelayManager) -> Result<(), DelayHookError> {
         crate::find_function("ntdll.dll", "LdrLoadDll").ok_or(DelayHookError::LdrHookFailed)?;
 
     let mut tx = TransactionCore::begin();
-    tx.update_all_threads();
     let tramp = tx
         .attach(target as *mut u8, hooked_ldr_load_dll as *const u8)
         .map_err(|_| DelayHookError::LdrHookFailed)?;

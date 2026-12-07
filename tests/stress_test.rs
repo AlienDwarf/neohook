@@ -72,7 +72,6 @@ fn multithreaded_hook_stability() {
 
     for _ in 0..ITERATIONS {
         let mut session = DetourTransaction::begin();
-        session.update_all_threads();
 
         let tramp = session
             .attach(
@@ -234,7 +233,6 @@ fn real_redirection_safety() {
     thread::sleep(Duration::from_millis(50));
 
     let mut session = DetourTransaction::begin();
-    session.update_all_threads();
 
     session
         .attach(

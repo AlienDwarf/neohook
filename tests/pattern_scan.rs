@@ -106,7 +106,6 @@ fn attach_pattern_hooks_a_local_function_end_to_end() {
         .join(" ");
 
     let mut tx = DetourTransaction::begin();
-    tx.update_all_threads();
     let trampoline = tx
         .attach_pattern(&module, &signature, add_detour as *const u8)
         .expect("attach_pattern should resolve and queue the hook");

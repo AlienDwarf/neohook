@@ -916,7 +916,6 @@ fn ffi_check_function_and_export() {
     }
 
     let mut tx = neohook::DetourTransaction::begin();
-    tx.update_all_threads();
     tx.attach(detect_target as *mut u8, detect_detour as *const u8)
         .expect("attach");
     let hooks = tx.commit().expect("commit");

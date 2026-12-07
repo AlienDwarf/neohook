@@ -32,14 +32,12 @@ extern "system" fn second_detour(x: u32) -> u32 {
 #[test]
 fn chaining_onto_a_gateway_dropped_before_commit_fails() {
     let mut tx = DetourTransaction::begin();
-    tx.update_all_threads();
     let gateway = tx
         .attach(target as *mut u8, first_detour as *const u8)
         .expect("attach the base hook");
     let base = tx.commit().expect("commit the base hook");
 
     let mut chain = DetourTransaction::begin();
-    chain.update_all_threads();
     chain
         .attach(gateway, second_detour as *const u8)
         .expect("attach onto the managed gateway");

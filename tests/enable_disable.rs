@@ -30,7 +30,6 @@ fn inline_hook_disable_enable_roundtrip() {
     assert_eq!(inline_target(1), 2);
 
     let mut tx = DetourTransaction::begin();
-    tx.update_all_threads();
     tx.attach(inline_target as *mut u8, inline_detour as *const u8)
         .expect("attach should succeed");
     let mut hooks = tx.commit().expect("commit should succeed");

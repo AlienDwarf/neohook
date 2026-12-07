@@ -60,7 +60,6 @@ int main()
               "the function is hooked before anything hooked it");
 
         neohook::Transaction tx;
-        tx.update_all_threads();
         tx.attach(reinterpret_cast<void *>(&target), &detour);
         neohook::HookGuard guard = tx.commit();
 
