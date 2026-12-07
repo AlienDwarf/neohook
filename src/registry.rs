@@ -22,7 +22,6 @@
 //! use neohook::{registry, DetourTransaction};
 //!
 //! let mut tx = DetourTransaction::begin();
-//! tx.update_all_threads();
 //! tx.attach(target as *mut u8, detour as *const u8)?;
 //! let mut hooks = tx.commit()?;
 //!
@@ -191,7 +190,6 @@ mod tests {
 
     fn install_one() -> Hook {
         let mut tx = DetourTransaction::begin();
-        tx.update_all_threads();
         tx.attach(reg_target as *mut u8, reg_detour as *const u8)
             .expect("attach");
         let mut hooks = tx.commit().expect("commit");

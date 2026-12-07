@@ -121,7 +121,6 @@ fn commit_does_not_touch_the_heap_while_threads_are_suspended() {
     let mut hooks = Vec::new();
     let frozen_ops = heap_ops_while_frozen(|| {
         let mut tx = DetourTransaction::begin();
-        tx.update_all_threads();
         tx.attach(commit_target as *mut u8, commit_detour as *const u8)
             .expect("attach");
         hooks = tx.commit().expect("commit");
@@ -160,7 +159,6 @@ fn failed_commit_rolls_back_without_touching_the_heap() {
     let mut result = None;
     let frozen_ops = heap_ops_while_frozen(|| {
         let mut tx = DetourTransaction::begin();
-        tx.update_all_threads();
         tx.attach(commit_target as *mut u8, commit_detour as *const u8)
             .expect("attach real target");
         tx.attach(page, commit_detour as *const u8)
@@ -203,7 +201,6 @@ fn iat_commit_and_detach_do_not_touch_the_heap_while_threads_are_suspended() {
     let mut hooks = Vec::new();
     let attach_ops = heap_ops_while_frozen(|| {
         let mut tx = DetourTransaction::begin();
-        tx.update_all_threads();
         tx.attach_iat(
             exe,
             "KERNEL32.dll",
@@ -217,7 +214,6 @@ fn iat_commit_and_detach_do_not_touch_the_heap_while_threads_are_suspended() {
 
     let detach_ops = heap_ops_while_frozen(|| {
         let mut tx = DetourTransaction::begin();
-        tx.update_all_threads();
         tx.detach(&mut hooks[0]).expect("detach");
         tx.commit().expect("detach commit");
     });

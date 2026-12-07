@@ -36,7 +36,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     assert_eq!(sub(7, 2), 5);
 
     let mut tx = TransactionCore::begin();
-    tx.update_all_threads();
 
     let add_trampoline = tx.attach(add as *mut u8, add_detour as *const u8)?;
     let sub_trampoline = tx.attach(sub as *mut u8, sub_detour as *const u8)?;

@@ -468,13 +468,15 @@ uint8_t *detours_code_from_pointer(const uint8_t *pointer);
 DetourTransaction *detours_transaction_begin(void);
 
 /**
- * Opens, suspends, and tracks the thread identified by `thread_id`.
+ * Adds the thread identified by `thread_id` to the threads the commit
+ * suspends, and limits the commit to the threads added this way. Without a
+ * call to this function the commit suspends every other thread.
  *
  * Returns `1` if the transaction pointer is valid and the request was accepted,
  * or `0` if `tx` is null or the transaction is no longer pending.
  *
- * Invalid, inaccessible, or skipped thread IDs are treated as non-fatal and
- * still return `1`, matching NeoHook's best-effort thread tracking behavior.
+ * Invalid or inaccessible thread IDs are ignored by the commit and still
+ * return `1`.
  *
  * # Safety
  * `tx` must be a valid transaction pointer previously returned by
@@ -679,8 +681,9 @@ uint8_t *detours_transaction_attach_vtable_instance(DetourTransaction *tx,
                                                     const uint8_t *detour);
 
 /**
- * Suspends all threads in the current process except the calling thread and
- * registers them to be resumed later as part of the transaction.
+ * Selects every other thread of the process to be suspended by the commit.
+ * This is the default, so the call is only needed to undo an earlier
+ * `detours_transaction_suspend_threads(tx, 0)`.
  *
  * Returns `1` if the transaction pointer is valid and the request was accepted,
  * or `0` if `tx` is null or the transaction is no longer pending.
@@ -692,8 +695,24 @@ uint8_t *detours_transaction_attach_vtable_instance(DetourTransaction *tx,
 int32_t detours_transaction_update_all_threads(DetourTransaction *tx);
 
 /**
- * Aborts the given transaction, discarding all pending hooks and resuming any
- * tracked threads.
+ * Chooses whether the commit suspends the other threads of the process while
+ * it patches code: non-zero for every other thread (the default), `0` for
+ * none.
+ *
+ * Pass `0` only when nothing else can run the code being patched, e.g. when
+ * the hooks are installed before other threads start.
+ *
+ * Returns `1` if the transaction pointer is valid and the request was accepted,
+ * or `0` if `tx` is null or the transaction is no longer pending.
+ *
+ * # Safety
+ * `tx` must be a valid transaction pointer previously returned by
+ * `detours_transaction_begin()`.
+ */
+int32_t detours_transaction_suspend_threads(DetourTransaction *tx, int32_t suspend);
+
+/**
+ * Aborts the given transaction, discarding all pending hooks.
  *
  * Calling this on an already finished transaction has no effect.
  *

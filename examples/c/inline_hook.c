@@ -61,9 +61,8 @@ int main(void)
         return 1;
     }
 
-    /* Suspend the other threads for the duration of the patch, so none of them
-       can be executing inside the prologue we are about to overwrite. */
-    detours_transaction_update_all_threads(tx);
+    /* The commit suspends the other threads for the duration of the patch, so
+       none of them can be executing inside the prologue it overwrites. */
 
     /* One call instead of GetModuleHandle + GetProcAddress + attach. */
     trampoline = detours_transaction_attach_export(

@@ -69,7 +69,6 @@ int main()
 
         {
             neohook::Transaction tx;
-            tx.update_all_threads();
 
             // The template argument is deduced from the detour, so the returned
             // trampoline comes back already typed.

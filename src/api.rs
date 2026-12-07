@@ -3,7 +3,7 @@
 use crate::DetourError;
 use crate::introspect;
 use crate::midhook::HookContext;
-use crate::transaction::{Hook, TransactionCore};
+use crate::transaction::{Hook, Threads, TransactionCore};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::marker::PhantomData;
 use windows_sys::Win32::Foundation::HMODULE;
@@ -70,32 +70,44 @@ impl<'a> DetourTransaction<'a> {
         }
     }
 
-    /// Tracks the given thread for the duration of the transaction. It is
-    /// suspended while the commit patches code and resumed afterwards.
+    /// Selects the threads the commit suspends while it patches code.
+    ///
+    /// By default that is every other thread of the process. Use
+    /// [`Threads::None`] when nothing else can run the code being patched, or
+    /// [`Threads::Only`] to name the threads yourself. Has no effect once the
+    /// transaction is finished.
+    pub fn threads(&mut self, threads: Threads) {
+        if let Some(tx) = &mut self.inner {
+            tx.threads(threads);
+        }
+    }
+
+    /// Adds the given thread to the threads the commit suspends, and limits
+    /// the commit to the threads added this way.
     ///
     /// The caller only provides the thread ID. NeoHook opens and owns the required thread handle internally.
-    ///
-    /// This can be used to keep other threads from executing code while hooks
-    /// are being installed.
     ///
     /// # Errors
     ///
     /// Returns `Err(DetourError::NotStarted)` if the transaction has already
     /// been committed or aborted.
+    #[deprecated(since = "0.17.0", note = "use `threads(Threads::Only(..))`")]
     pub fn update_thread(&mut self, thread_id: u32) -> Result<(), DetourError> {
+        #[allow(deprecated)]
         self.inner
             .as_mut()
             .ok_or(DetourError::NotStarted)?
             .update_thread(thread_id)
     }
 
-    /// Tracks all threads in the current process except the calling thread, so
-    /// the commit suspends them while it patches code.
-    ///
-    /// This is a convenience method for preparing a transaction before hooks are
-    /// attached and committed.
+    /// Selects every other thread of the process, which is the default.
+    #[deprecated(
+        since = "0.17.0",
+        note = "commit suspends all threads by default; use `threads` to change that"
+    )]
     pub fn update_all_threads(&mut self) {
         if let Some(tx) = &mut self.inner {
+            #[allow(deprecated)]
             tx.update_all_threads();
         }
     }
@@ -319,8 +331,7 @@ impl<'a> DetourTransaction<'a> {
 
     /// Aborts the transaction and discards all pending hooks.
     ///
-    /// Any tracked threads are resumed as part of the abort process. Calling
-    /// this on an already finished transaction has no effect.
+    /// Calling this on an already finished transaction has no effect.
     pub fn abort(&mut self) {
         if let Some(mut tx) = self.inner.take() {
             tx.abort();
@@ -379,13 +390,15 @@ pub extern "C" fn detours_transaction_begin() -> *mut DetourTransaction<'static>
     })
 }
 
-/// Opens, suspends, and tracks the thread identified by `thread_id`.
+/// Adds the thread identified by `thread_id` to the threads the commit
+/// suspends, and limits the commit to the threads added this way. Without a
+/// call to this function the commit suspends every other thread.
 ///
 /// Returns `1` if the transaction pointer is valid and the request was accepted,
 /// or `0` if `tx` is null or the transaction is no longer pending.
 ///
-/// Invalid, inaccessible, or skipped thread IDs are treated as non-fatal and
-/// still return `1`, matching NeoHook's best-effort thread tracking behavior.
+/// Invalid or inaccessible thread IDs are ignored by the commit and still
+/// return `1`.
 ///
 /// # Safety
 /// `tx` must be a valid transaction pointer previously returned by
@@ -401,6 +414,7 @@ pub unsafe extern "C" fn detours_transaction_update_thread(
         }
 
         let tx_ref = unsafe { &mut *tx };
+        #[allow(deprecated)]
         tx_ref.update_thread(thread_id).map(|_| 1).unwrap_or(0)
     })
 }
@@ -790,8 +804,9 @@ pub unsafe extern "C" fn detours_transaction_attach_vtable_instance(
     })
 }
 
-/// Suspends all threads in the current process except the calling thread and
-/// registers them to be resumed later as part of the transaction.
+/// Selects every other thread of the process to be suspended by the commit.
+/// This is the default, so the call is only needed to undo an earlier
+/// `detours_transaction_suspend_threads(tx, 0)`.
 ///
 /// Returns `1` if the transaction pointer is valid and the request was accepted,
 /// or `0` if `tx` is null or the transaction is no longer pending.
@@ -813,13 +828,50 @@ pub unsafe extern "C" fn detours_transaction_update_all_threads(
             return 0;
         }
 
+        #[allow(deprecated)]
         tx_ref.update_all_threads();
         1
     })
 }
 
-/// Aborts the given transaction, discarding all pending hooks and resuming any
-/// tracked threads.
+/// Chooses whether the commit suspends the other threads of the process while
+/// it patches code: non-zero for every other thread (the default), `0` for
+/// none.
+///
+/// Pass `0` only when nothing else can run the code being patched, e.g. when
+/// the hooks are installed before other threads start.
+///
+/// Returns `1` if the transaction pointer is valid and the request was accepted,
+/// or `0` if `tx` is null or the transaction is no longer pending.
+///
+/// # Safety
+/// `tx` must be a valid transaction pointer previously returned by
+/// `detours_transaction_begin()`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn detours_transaction_suspend_threads(
+    tx: *mut DetourTransaction<'static>,
+    suspend: i32,
+) -> i32 {
+    ffi_guard(0, || {
+        if tx.is_null() {
+            return 0;
+        }
+
+        let tx_ref = unsafe { &mut *tx };
+        if tx_ref.inner.is_none() {
+            return 0;
+        }
+
+        tx_ref.threads(if suspend != 0 {
+            Threads::All
+        } else {
+            Threads::None
+        });
+        1
+    })
+}
+
+/// Aborts the given transaction, discarding all pending hooks.
 ///
 /// Calling this on an already finished transaction has no effect.
 ///
@@ -2572,7 +2624,6 @@ mod attach_export_tests {
         assert_ne!(real, 0xABCD_1234);
 
         let mut tx = DetourTransaction::begin();
-        tx.update_all_threads();
         let tramp = tx
             .attach_export("kernel32.dll", "GetCurrentProcessId", detour as *const u8)
             .expect("attach_export should resolve and queue the hook");

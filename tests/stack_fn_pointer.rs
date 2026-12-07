@@ -55,7 +55,6 @@ fn stack_function_pointer_to_target_is_not_redirected() {
     }
 
     let mut tx = DetourTransaction::begin();
-    tx.update_all_threads();
     tx.attach(target as *mut u8, pointer_detour as *const u8)
         .expect("attach should succeed");
     let _hooks = tx.commit().expect("commit should succeed");

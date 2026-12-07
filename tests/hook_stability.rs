@@ -51,7 +51,6 @@ fn stack_redirection_remains_stable_while_other_thread_is_inside_target() {
     thread::sleep(Duration::from_millis(50));
 
     let mut tx = DetourTransaction::begin();
-    tx.update_all_threads();
 
     #[cfg(debug_assertions)]
     tx.dump_state();

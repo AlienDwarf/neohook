@@ -69,7 +69,6 @@ fn scenario() {
     workers.push(std::thread::spawn(move || {
         while !s.load(Ordering::Relaxed) {
             let mut tx = DetourTransaction::begin();
-            tx.update_all_threads();
             tx.attach(inline_target as *mut u8, inline_detour as *const u8)
                 .expect("attach");
             drop(tx.commit().expect("commit"));

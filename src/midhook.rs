@@ -292,8 +292,6 @@ impl MidHook {
         };
 
         let mut tx = TransactionCore::begin();
-        tx.update_all_threads();
-
         // Patch the exact target with a jump to the stub. The returned gateway
         // runs the relocated original bytes and resumes at target + stolen_len,
         // which is exactly where the stub must continue execution.

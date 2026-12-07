@@ -90,7 +90,6 @@ extern "C" fn deep_detour() {}
 
 fn scenario() {
     let mut tx = DetourTransaction::begin();
-    tx.update_all_threads();
     let tramp = tx
         .attach(
             deep_target as *const () as *mut u8,

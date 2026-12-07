@@ -30,7 +30,6 @@ fn race() {
 
     // Hold the transaction lock, as user code between update and commit does.
     let mut tx = DetourTransaction::begin();
-    tx.update_all_threads();
 
     let second = std::thread::spawn(|| {
         unsafe { DelayHook::register("kernel32.dll", "GetConsoleCP", never_called as *const u8) }

@@ -110,7 +110,6 @@ fn invalid_input_is_reported() {
 fn inline_hook_is_found_with_its_destination() {
     let _serial = serial();
     let mut tx = DetourTransaction::begin();
-    tx.update_all_threads();
     tx.attach(inline_target as *mut u8, detour as *const u8)
         .expect("attach");
     let hooks = tx.commit().expect("commit");
@@ -170,7 +169,6 @@ fn iat_hook_is_found_by_a_module_scan() {
     );
     let exe = unsafe { GetModuleHandleW(std::ptr::null()) };
     let mut tx = DetourTransaction::begin();
-    tx.update_all_threads();
     tx.attach_iat(
         exe,
         "KERNEL32.dll",
@@ -212,7 +210,6 @@ fn eat_hook_is_found() {
     let h_module = get_module_handle(module).expect("loaded");
 
     let mut tx = DetourTransaction::begin();
-    tx.update_all_threads();
     tx.attach_eat(h_module, "timeGetTime", export_detour as *const u8)
         .expect("attach_eat");
     let hooks = tx.commit().expect("commit");

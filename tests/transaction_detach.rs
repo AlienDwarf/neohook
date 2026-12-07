@@ -33,7 +33,6 @@ fn rust_transaction_detach_removes_only_selected_hook() {
     assert_eq!(target_two(1), 3);
 
     let mut attach_tx = DetourTransaction::begin();
-    attach_tx.update_all_threads();
     attach_tx
         .attach(target_one as *mut u8, detour_one as *const u8)
         .expect("first attach should succeed");
@@ -46,7 +45,6 @@ fn rust_transaction_detach_removes_only_selected_hook() {
     assert_eq!(target_two(1), 201);
 
     let mut detach_tx = DetourTransaction::begin();
-    detach_tx.update_all_threads();
     detach_tx
         .detach(&mut hooks[0])
         .expect("detach should queue");

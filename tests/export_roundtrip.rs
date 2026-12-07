@@ -46,7 +46,6 @@ fn roundtrip(module: &str, name: &str, detour: WinapiGetter, sentinel: u32) {
     let before = unsafe { snapshot(code, PROLOGUE_SNAPSHOT) };
 
     let mut tx = DetourTransaction::begin();
-    tx.update_all_threads();
     let trampoline = tx
         .attach(code, detour as *const u8)
         .unwrap_or_else(|e| panic!("attach {module}!{name} failed: {e:?}"));

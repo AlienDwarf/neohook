@@ -39,7 +39,6 @@ fn hook_chaining_works() {
         .attach(base_calculation as *mut u8, detour_add_100 as *const u8)
         .expect("failed to attach first hook");
 
-    tx1.update_all_threads();
     let _hook1 = tx1.commit().expect("failed to commit first hook");
 
     let tramp1: fn(i32) -> i32 = unsafe { std::mem::transmute(tramp1_ptr) };
@@ -53,7 +52,6 @@ fn hook_chaining_works() {
         .attach(tramp1_ptr, detour_multiply_2 as *const u8)
         .expect("failed to attach second hook");
 
-    tx2.update_all_threads();
     let _hook2 = tx2.commit().expect("failed to commit second hook");
 
     let tramp2: fn(i32) -> i32 = unsafe { std::mem::transmute(tramp2_ptr) };

@@ -125,7 +125,6 @@ int main()
         std::uint32_t value = 0;
         {
             neohook::Transaction tx;
-            tx.update_all_threads();
             tx.attach(reinterpret_cast<void *>(&protected_function), &detour);
             neohook::HookGuard hooks = tx.commit();
 

@@ -123,7 +123,6 @@ int main(void)
         fprintf(stderr, "detours_transaction_begin failed\n");
         return 1;
     }
-    detours_transaction_update_all_threads(tx);
     if (!detours_transaction_attach(tx, (uint8_t *)protected_function, (const uint8_t *)detour)) {
         fprintf(stderr, "detours_transaction_attach failed\n");
         detours_transaction_abort(tx);

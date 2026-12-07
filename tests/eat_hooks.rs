@@ -181,7 +181,6 @@ fn enumerate_exports_reports_a_hooked_export() {
     // it, not overflow.
     let module = kernel32();
     let mut tx = TransactionCore::begin();
-    tx.update_all_threads();
     tx.attach_eat(module, "GetTickCount", get_tick_count_detour as *const u8)
         .expect("attach_eat");
     let hooks = tx.commit().expect("commit");

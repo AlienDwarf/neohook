@@ -143,7 +143,6 @@ impl Drop for Generated {
 fn through_trampoline() -> (bool, usize) {
     let generated = Generated::new();
     let mut tx = DetourTransaction::begin();
-    tx.update_all_threads();
     let trampoline = tx
         .attach(generated.page, detour as *const u8)
         .expect("attach the generated function");

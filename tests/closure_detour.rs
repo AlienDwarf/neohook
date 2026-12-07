@@ -66,7 +66,6 @@ fn reused_call_site_forwards_to_the_current_original() {
     // A fresh transaction reclaims the first trampoline; the unrelated hook may
     // reuse its memory.
     let mut tx = DetourTransaction::begin();
-    tx.update_all_threads();
     tx.attach(unrelated_target as *mut u8, unrelated_detour as *const u8)
         .expect("attach unrelated");
     let unrelated = tx.commit().expect("commit unrelated");

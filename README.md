@@ -137,7 +137,6 @@ Install several hooks atomically - if one fails, none stays applied:
 use neohook::DetourTransaction;
 
 let mut tx = DetourTransaction::begin();
-tx.update_all_threads(); // suspended while the commit patches
 
 let original_a = tx.attach(fn_a as *mut u8, detour_a as *const u8).unwrap(); // trampoline
 tx.attach(fn_b as *mut u8, detour_b as *const u8).unwrap();
@@ -170,7 +169,6 @@ unsafe extern "system" fn hooked_sleep(ms: u32) {
 fn main() {
     let exe = unsafe { GetModuleHandleW(std::ptr::null()) };
     let mut tx = DetourTransaction::begin();
-    tx.update_all_threads();
     tx.attach_iat(exe, "KERNEL32.dll", "Sleep", hooked_sleep as *const u8)
         .expect("IAT hook failed");
     let hooks = tx.commit().expect("transaction failed");
@@ -234,7 +232,6 @@ static ACTIVE_HOOKS: OnceLock<Vec<Hook>> = OnceLock::new();
 
 fn install_hooks() {
     let mut tx = DetourTransaction::begin();
-    tx.update_all_threads();
     tx.attach(target as *mut u8, detour as *const u8).unwrap();
     let _ = ACTIVE_HOOKS.set(tx.commit().expect("hook install failed"));
 }
@@ -297,7 +294,7 @@ DetourTransaction::commit()
 │
 ├─ 1. PREPARE ── allocate and build everything that needs memory, take the
 │                code-write lock (nothing may allocate while threads are frozen)
-├─ 2. FREEZE  ── SuspendThread() on every tracked thread
+├─ 2. FREEZE  ── SuspendThread() on every other thread
 ├─ 3. REDIRECT ─ an instruction pointer inside the stolen bytes moves to the
 │                trampoline; so does a return address into them anywhere on the stack
 ├─ 4. PATCH   ── write the jump into each target; on any failure roll back

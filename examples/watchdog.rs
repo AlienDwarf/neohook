@@ -65,7 +65,6 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // Install a normal inline hook.
     let mut tx = DetourTransaction::begin();
-    tx.update_all_threads();
     tx.attach(protected as *mut u8, detour as *const u8)?;
     let hooks = tx.commit()?;
     println!("after hook:     {}", call(target_fn));

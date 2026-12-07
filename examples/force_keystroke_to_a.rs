@@ -134,7 +134,6 @@ fn install_hook() -> neohook::Hook {
     let target = proc as *mut u8;
 
     let mut tx = DetourTransaction::begin();
-    tx.update_all_threads();
     let tramp = tx
         .attach(target, hooked_get_message as *const u8)
         .expect("failed to attach GetMessageW hook");

@@ -87,7 +87,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("before hook:      {}", thunk(5));
 
     let mut tx = DetourTransaction::begin();
-    tx.update_all_threads();
 
     let trampoline = tx.attach(thunk_page.ptr(), detour_function as *const u8)?;
     let _hooks = tx.commit()?;

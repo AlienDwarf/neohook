@@ -52,7 +52,6 @@ unsafe impl<T> Send for Moved<T> {}
 /// and reports whether it finished without waiting for the commit.
 fn finishes_while_a_transaction_is_open(write: impl FnOnce() + Send + 'static) -> bool {
     let mut tx = DetourTransaction::begin();
-    tx.update_all_threads();
 
     let (done_tx, done_rx) = mpsc::channel();
     let writer = std::thread::spawn(move || {
@@ -70,7 +69,6 @@ fn finishes_while_a_transaction_is_open(write: impl FnOnce() + Send + 'static) -
 #[test]
 fn hook_writes_do_not_wait_for_an_open_transaction() {
     let mut tx = DetourTransaction::begin();
-    tx.update_all_threads();
     tx.attach(inline_target as *mut u8, inline_detour as *const u8)
         .expect("attach");
     let mut hooks = tx.commit().expect("commit");
