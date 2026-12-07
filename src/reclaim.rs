@@ -27,11 +27,10 @@
 //! quarantine is empty) and can also be called directly by code that only ever
 //! unhooks and never installs again.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, HANDLE};
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, GetThreadContext};
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualFree,
     VirtualQuery,
@@ -73,18 +72,6 @@ const WALK_ROUNDS: usize = 4;
 
 /// Size of one stack slot.
 const WORD: usize = std::mem::size_of::<usize>();
-
-/// `ntdll!NtGetNextThread`, which walks the threads of a process one handle at a
-/// time. Unlike a Toolhelp snapshot it allocates nothing, so it is usable while
-/// the other threads are suspended.
-type NtGetNextThreadFn = unsafe extern "system" fn(
-    process: HANDLE,
-    thread: HANDLE,
-    access: u32,
-    attributes: u32,
-    flags: u32,
-    new_thread: *mut HANDLE,
-) -> i32;
 
 /// A retired executable region awaiting release, stored as integers so the
 /// quarantine is `Send`.
@@ -183,7 +170,7 @@ unsafe fn free_quiescent_regions(regions: Vec<Region>) -> Vec<Region> {
 
     // Resolve the thread walker before anything is frozen: `GetModuleHandle`
     // takes the loader lock, which a suspended thread could own.
-    let next_thread = nt_get_next_thread();
+    let next_thread = crate::threads::nt_get_next_thread();
 
     // Reserve up front so no push reallocates (which would take the heap lock)
     // while threads are suspended. Inputs are iterated by reference for the same
@@ -367,19 +354,6 @@ unsafe fn thread_has_exited(h_thread: HANDLE) -> bool {
     }
 }
 
-/// Cached pointer to `ntdll!NtGetNextThread`, resolved once.
-fn nt_get_next_thread() -> Option<NtGetNextThreadFn> {
-    static ADDR: OnceLock<Option<usize>> = OnceLock::new();
-    let addr = *ADDR.get_or_init(|| unsafe {
-        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-        if ntdll.is_null() {
-            return None;
-        }
-        GetProcAddress(ntdll, c"NtGetNextThread".as_ptr().cast()).map(|p| p as usize)
-    });
-    addr.map(|a| unsafe { std::mem::transmute::<usize, NtGetNextThreadFn>(a) })
-}
-
 /// Freezes and inspects any thread the pre-suspend enumeration missed, which a
 /// Toolhelp snapshot cannot find again without allocating.
 ///
@@ -388,7 +362,7 @@ fn nt_get_next_thread() -> Option<NtGetNextThreadFn> {
 /// inspects it, then restarts the walk in case it spawned more. Returns `false`
 /// if a thread could not be caught up, so nothing may be freed.
 unsafe fn catch_up_new_threads(
-    next_thread: Option<NtGetNextThreadFn>,
+    next_thread: Option<crate::threads::NtGetNextThreadFn>,
     handles: &mut Vec<HANDLE>,
     frozen: &mut Vec<u32>,
     regions: &[Region],

@@ -1,9 +1,10 @@
 // Copyright (c) 2026 NeoHook Authors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::sync::{Mutex, MutexGuard, OnceLock, TryLockError};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 use windows_sys::Win32::System::Threading::*;
 
 /// Serializes every pass that suspends the other threads of the process: a
@@ -61,6 +62,31 @@ pub(crate) fn try_hold_freeze_lock() -> Option<FreezeGuard> {
         Err(TryLockError::WouldBlock) => None,
         Err(TryLockError::Poisoned(p)) => Some(freeze_guard(p.into_inner())),
     }
+}
+
+/// `ntdll!NtGetNextThread`, which walks the threads of a process one handle at a
+/// time. Unlike a Toolhelp snapshot it allocates nothing, so it is usable while
+/// the other threads are suspended.
+pub(crate) type NtGetNextThreadFn = unsafe extern "system" fn(
+    process: HANDLE,
+    thread: HANDLE,
+    access: u32,
+    attributes: u32,
+    flags: u32,
+    new_thread: *mut HANDLE,
+) -> i32;
+
+/// Cached pointer to `ntdll!NtGetNextThread`, resolved once.
+pub(crate) fn nt_get_next_thread() -> Option<NtGetNextThreadFn> {
+    static ADDR: OnceLock<Option<usize>> = OnceLock::new();
+    let addr = *ADDR.get_or_init(|| unsafe {
+        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+        if ntdll.is_null() {
+            return None;
+        }
+        GetProcAddress(ntdll, c"NtGetNextThread".as_ptr().cast()).map(|p| p as usize)
+    });
+    addr.map(|a| unsafe { std::mem::transmute::<usize, NtGetNextThreadFn>(a) })
 }
 
 /// Provides functionality to enumerate threads
