@@ -45,8 +45,19 @@ fn entry_point_lies_within_the_module_image() {
 
 #[test]
 fn entry_point_of_null_resolves_main_executable() {
-    assert!(
-        get_entry_point(std::ptr::null_mut()).is_some(),
+    // `AddressOfEntryPoint` of the test executable, read from its headers.
+    let exe = unsafe { GetModuleHandleW(std::ptr::null()) } as *const u8;
+    let expected = unsafe {
+        let nt = exe.add(exe.add(0x3C).cast::<u32>().read_unaligned() as usize);
+        // Signature (4) + file header (20), then 16 bytes into the optional
+        // header, for PE32 and PE32+ alike.
+        let rva = nt.add(4 + 20 + 16).cast::<u32>().read_unaligned();
+        exe.add(rva as usize)
+    };
+
+    assert_eq!(
+        get_entry_point(std::ptr::null_mut()),
+        Some(expected),
         "null handle should resolve the main executable entry point"
     );
 }

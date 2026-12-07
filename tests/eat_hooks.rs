@@ -11,7 +11,8 @@
 //! they only affect lookups they perform themselves.
 
 use neohook::{
-    DetourTransaction, TransactionCore, enumerate_exports, find_function, get_module_handle,
+    DetourError, DetourTransaction, EatHookError, TransactionCore, enumerate_exports,
+    find_function, get_module_handle,
 };
 use std::ffi::CString;
 use windows_sys::Win32::Foundation::HMODULE;
@@ -154,23 +155,30 @@ fn attach_eat_rejects_null_detour() {
 fn attach_eat_rejects_forwarder_export() {
     let module = kernel32();
 
-    // kernel32 forwards a number of exports to kernelbase/ntdll. Pick one so we
-    // can confirm that forwarders (which have no code slot) are rejected.
+    // kernel32 forwards HeapAlloc to ntdll!RtlAllocateHeap, so the export has
+    // no code slot to redirect.
     let exports = unsafe { enumerate_exports(module) }.expect("kernel32 exports");
-    let Some(forwarder) = exports
+    let heap_alloc = exports
         .iter()
-        .find(|e| e.forwarder.is_some() && e.name.is_some())
-    else {
-        // No forwarded named export on this OS build; nothing to assert.
-        return;
-    };
-
-    let name = forwarder.name.as_deref().unwrap();
-    let mut tx = TransactionCore::begin();
-    let result = tx.attach_eat(module, name, get_tick_count_detour as *const u8);
+        .find(|e| e.name.as_deref() == Some("HeapAlloc"))
+        .expect("kernel32 exports HeapAlloc");
+    let forwarder = heap_alloc
+        .forwarder
+        .as_deref()
+        .expect("HeapAlloc is a forwarder");
     assert!(
-        result.is_err(),
-        "forwarder export {name} should be rejected"
+        forwarder.eq_ignore_ascii_case("NTDLL.RtlAllocateHeap"),
+        "{forwarder}"
+    );
+
+    let mut tx = TransactionCore::begin();
+    let result = tx.attach_eat(module, "HeapAlloc", get_tick_count_detour as *const u8);
+    assert!(
+        matches!(
+            result,
+            Err(DetourError::Eat(EatHookError::TargetIsForwarder))
+        ),
+        "{result:?}"
     );
 }
 
@@ -225,8 +233,17 @@ fn address_resolved_while_hooked_survives_the_unhook() {
     // Free retired stubs, so a released one would now be unmapped.
     neohook::reclaim();
 
+    // On x86 the slot held the detour itself, so there is no stub and the
+    // cached address keeps running the detour.
     let value = unsafe { cached() };
     if cfg!(target_arch = "x86_64") {
         assert_ne!(value, 4242, "the stub leads to the original export again");
+    } else {
+        assert_eq!(cached as usize, processor_detour as *const () as usize);
+        assert_eq!(value, 4242);
     }
+
+    let fresh = find_function("ntdll.dll", "RtlGetCurrentProcessorNumber").unwrap();
+    let fresh: GetTickCountFn = unsafe { std::mem::transmute(fresh) };
+    assert_ne!(unsafe { fresh() }, 4242, "a new lookup finds the export");
 }

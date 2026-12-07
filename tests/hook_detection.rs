@@ -292,14 +292,16 @@ fn iat_redirect_behind_an_import_thunk_is_reported() {
     // kernel32!Sleep is a `jmp [__imp_Sleep]` thunk into kernelbase.
     let sleep = neohook::find_function("kernel32.dll", "Sleep").unwrap();
     let thunk = unsafe { std::slice::from_raw_parts(sleep, 3) };
-    if !(thunk.starts_with(&[0xFF, 0x25]) || thunk.starts_with(&[0x48, 0xFF, 0x25])) {
-        return; // not a thunk on this Windows build
-    }
+    assert!(
+        thunk.starts_with(&[0xFF, 0x25]) || thunk.starts_with(&[0x48, 0xFF, 0x25]),
+        "kernel32!Sleep is not an import thunk on this Windows build: {thunk:02X?}"
+    );
     let kernel32 = get_module_handle("kernel32.dll").unwrap();
     let imports = unsafe { neohook::enumerate_imports(kernel32) }.unwrap();
-    let Some(import) = imports.iter().find(|i| i.name.as_deref() == Some("Sleep")) else {
-        return;
-    };
+    let import = imports
+        .iter()
+        .find(|i| i.name.as_deref() == Some("Sleep"))
+        .expect("kernel32 imports Sleep");
 
     let mut tx = DetourTransaction::begin();
     tx.attach_iat(kernel32, &import.dll, "Sleep", sleep_detour as *const u8)

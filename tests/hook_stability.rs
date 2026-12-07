@@ -22,9 +22,11 @@ extern "C" fn target_function(x: i32) -> i32 {
 extern "C" fn sub_function_slow() {
     // While this thread is sleeping, the return address back into
     // `target_function` remains on the stack.
+    INSIDE_TARGET.store(true, Ordering::SeqCst);
     thread::sleep(Duration::from_millis(200));
 }
 
+static INSIDE_TARGET: AtomicBool = AtomicBool::new(false);
 static DETOUR_CALLED: AtomicBool = AtomicBool::new(false);
 
 #[inline(never)]
@@ -34,8 +36,9 @@ extern "C" fn detour_function(x: i32) -> i32 {
 }
 
 #[test]
-fn stack_redirection_remains_stable_while_other_thread_is_inside_target() {
+fn call_in_flight_during_the_commit_finishes_on_the_original_code() {
     DETOUR_CALLED.store(false, Ordering::SeqCst);
+    INSIDE_TARGET.store(false, Ordering::SeqCst);
 
     let barrier = Arc::new(Barrier::new(2));
     let worker_barrier = Arc::clone(&barrier);
@@ -47,8 +50,10 @@ fn stack_redirection_remains_stable_while_other_thread_is_inside_target() {
 
     barrier.wait();
 
-    // Give the worker thread enough time to enter `sub_function_slow()`.
-    thread::sleep(Duration::from_millis(50));
+    // The hook must go in while the worker is inside `target_function`.
+    while !INSIDE_TARGET.load(Ordering::SeqCst) {
+        thread::yield_now();
+    }
 
     let mut tx = DetourTransaction::begin();
 
@@ -65,10 +70,13 @@ fn stack_redirection_remains_stable_while_other_thread_is_inside_target() {
 
     let final_value = handle.join().expect("worker thread crashed");
 
-    // If stack redirection works, the worker thread should survive.
-    // Depending on timing and instruction position, the in-flight call may
-    // still return through the original path or through the detour path.
-    assert!(final_value == 11 || final_value == 110);
+    // The worker entered before the hook existed, so it has to come back
+    // through the original code, wherever its return address pointed.
+    assert_eq!(final_value, 11);
+    assert!(
+        !DETOUR_CALLED.load(Ordering::SeqCst),
+        "the in-flight call ended up in the detour"
+    );
 
     // A fresh call after the hook must go through the detour.
     assert_eq!(target_function(10), 110);
