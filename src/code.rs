@@ -23,6 +23,19 @@ const MAX_JUMP_FOLLOWS: usize = 32;
 /// process memory. Invalid pointers can still cause undefined behavior on
 /// platforms where the OS allows the query but a later read faults.
 pub unsafe fn detour_code_from_pointer(pointer: *const u8) -> *mut u8 {
+    unsafe { follow_jumps_until(pointer, |_| false) }
+}
+
+/// [`detour_code_from_pointer`], except that the walk ends at the first
+/// address `stop` accepts, without following the jump found there.
+///
+/// # Safety
+///
+/// Same contract as [`detour_code_from_pointer`].
+pub(crate) unsafe fn follow_jumps_until(
+    pointer: *const u8,
+    stop: impl Fn(*const u8) -> bool,
+) -> *mut u8 {
     if pointer.is_null() {
         return std::ptr::null_mut();
     }
@@ -31,7 +44,7 @@ pub unsafe fn detour_code_from_pointer(pointer: *const u8) -> *mut u8 {
     let mut seen = [0usize; MAX_JUMP_FOLLOWS];
     for seen_len in 0..MAX_JUMP_FOLLOWS {
         let addr = current as usize;
-        if seen[..seen_len].contains(&addr) {
+        if seen[..seen_len].contains(&addr) || stop(current) {
             break;
         }
         seen[seen_len] = addr;

@@ -848,6 +848,10 @@ impl TransactionCore {
     /// gateway that an installed hook is already chained on; chain onto that
     /// hook's gateway instead.
     ///
+    /// Returns `Err(DetourError::InvalidParameter)` if `target`, or a function
+    /// its jump thunks lead to, already carries an installed inline hook; chain
+    /// onto that hook's gateway instead.
+    ///
     /// # Safety
     /// The caller must ensure that `target` and `detour` are valid pointers. NeoHook performs basic validation but does not guarantee that the pointers are valid or that the memory they point to is properly aligned or accessible. Invalid pointers may cause undefined behavior, including crashes.
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -975,8 +979,14 @@ impl TransactionCore {
 
         // Entry-point hooks resolve leading jump stubs to the real function;
         // exact (mid-function) hooks must patch precisely where requested.
+        //
+        // The jump of an installed hook is not a thunk: following it would
+        // queue this hook on that hook's detour. The walk ends on the hooked
+        // function instead, which the overlap check below then rejects.
         if follow_thunks {
-            target = unsafe { crate::detour_code_from_pointer(target.cast_const()) };
+            target = unsafe {
+                crate::code::follow_jumps_until(target.cast_const(), live_patch_starts_at)
+            };
             if target.is_null() {
                 return Err(DetourError::InvalidParameter);
             }
