@@ -17,14 +17,15 @@ NeoHook makes runtime function hooking simple and reliable: Win32 APIs, game eng
 
 ---
 
-## What's New in 0.16.0
+## What's New in 0.17.0
 
-- **Signature inference** - estimate a function's arguments, return type and calling convention from its machine code ([`infer_signature`](#more-features)).
-- **Hook detection** - find inline, INT3, VEH, IAT and EAT hooks and where they lead ([`check_function`, `scan_module_hooks`](#more-features)).
-- **x64 unwind data** for trampolines, gateways and mid-hook stubs, so exceptions and stack walks pass through them.
-- Many fixes: handlers are removed with the last hook (DLLs using NeoHook unload cleanly), no deadlock between `unhook_all` in `DllMain` and an open transaction, whole-stack return-address redirection, hardened PE parsing.
+- **`commit` suspends the threads itself** - every other thread by default, listed when the commit runs, including threads that start in the meantime. `update_all_threads` is no longer needed; it and `update_thread` are deprecated.
+- **`Threads::{All, None, Only}`** - choose with `tx.threads(..)` which threads a commit suspends (C: `detours_transaction_suspend_threads`).
+- **A commit fails instead of guessing** - if a suspended thread cannot be read it returns `ThreadContextUnavailable`, and nothing is patched.
+- **`attach` rejects a target that is already hooked** instead of hooking the first hook's detour. Chain on the gateway the first hook returned.
+- Fixes: `YMM` upper halves survive mid-hook handlers, aligned context for x86 mid-hook handlers, no second hook on a hooked table slot, INT3 and inline hooks kept off the same bytes.
 
-The full list is in the [`v0.16.0` tag](https://github.com/aliendwarf/neohook/releases/tag/v0.16.0).
+The full list is in the [`v0.17.0` tag](https://github.com/aliendwarf/neohook/releases/tag/v0.17.0).
 
 ---
 
