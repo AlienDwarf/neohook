@@ -583,10 +583,9 @@ impl Analysis {
             }
         }
         #[cfg(target_arch = "x86_64")]
-        for slot in 0..REG_SLOTS {
-            if callee.xmm[slot].used && state.written & (1 << (XMM0 + slot)) == 0 {
-                let evidence = callee.xmm[slot];
-                self.xmm_evidence(slot as u8).merge(&evidence);
+        for (slot, evidence) in callee.xmm.iter().enumerate() {
+            if evidence.used && state.written & (1 << (XMM0 + slot)) == 0 {
+                self.xmm_evidence(slot as u8).merge(evidence);
             }
         }
         if tail && state.stack[RSP] == Some(ENTRY_SLOT) {
