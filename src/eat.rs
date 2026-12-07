@@ -537,6 +537,16 @@ mod tests {
         let slot = unsafe { EatHook::find_export_address(h, "GetProcAddress") }
             .expect("GetProcAddress should be exported by kernel32");
         assert!(!slot.is_null());
+
+        // The slot holds the RVA the loader resolves the name to.
+        let resolved = unsafe {
+            windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                h,
+                c"GetProcAddress".as_ptr().cast(),
+            )
+        }
+        .expect("GetProcAddress resolves");
+        assert_eq!(h as usize + unsafe { *slot } as usize, resolved as usize);
     }
 
     #[test]

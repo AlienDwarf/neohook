@@ -237,6 +237,11 @@ fn failed_eat_write_releases_its_stub_after_resume() {
         tx.attach(scratch_function(), detour as *const u8)
             .expect("attach scratch target");
         // Below the module base, so the slot cannot encode it and a stub is built.
+        let prepared =
+            unsafe { crate::eat::EatHook::prepare_export(module, "Fake", 0x10 as *const u8) }
+                .expect("prepare the export");
+        assert!(prepared.stub.is_some(), "the detour got no jump stub");
+        drop(prepared);
         tx.attach_eat(module, "Fake", 0x10 as *const u8)
             .expect("attach_eat on the read-only module");
 

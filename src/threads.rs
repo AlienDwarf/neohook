@@ -148,8 +148,14 @@ mod tests {
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     };
     use std::thread;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcessId, GetCurrentThreadId, GetProcessIdOfThread, OpenThread,
+        THREAD_QUERY_LIMITED_INFORMATION,
+    };
 
     #[test]
     fn enumerate_process_thread_ids_finds_spawned_threads() {
@@ -157,23 +163,43 @@ mod tests {
         let mut workers = Vec::new();
 
         // Spawn a number of worker threads so enumeration has something to find.
+        let (id_tx, id_rx) = mpsc::channel();
         for _ in 0..10 {
             let stop_flag = Arc::clone(&stop);
+            let id_tx = id_tx.clone();
             workers.push(thread::spawn(move || {
+                id_tx.send(unsafe { GetCurrentThreadId() }).unwrap();
                 while !stop_flag.load(Ordering::Relaxed) {
                     thread::yield_now();
                 }
             }));
         }
+        let worker_ids: Vec<u32> = (0..10).map(|_| id_rx.recv().unwrap()).collect();
 
         let thread_ids = ThreadEnumerator::enumerate_process_threads();
 
-        // We expect at least the spawned worker threads to be visible.
+        for id in &worker_ids {
+            assert!(thread_ids.contains(id), "worker thread {id} not listed");
+        }
         assert!(
-            thread_ids.len() >= 10,
-            "expected to find at least the spawned worker threads, found {}",
-            thread_ids.len()
+            !thread_ids.contains(&unsafe { GetCurrentThreadId() }),
+            "the calling thread must not be listed"
         );
+        // Only threads of this process: each ID opens and belongs to it.
+        for &id in &thread_ids {
+            let handle = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, id) };
+            if handle.is_null() {
+                // Exited since the snapshot.
+                continue;
+            }
+            let owner = unsafe { GetProcessIdOfThread(handle) };
+            unsafe { CloseHandle(handle) };
+            assert_eq!(
+                owner,
+                unsafe { GetCurrentProcessId() },
+                "thread {id} belongs to another process"
+            );
+        }
 
         stop.store(true, Ordering::Relaxed);
 

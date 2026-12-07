@@ -413,8 +413,20 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     fn alloc_nearby_stays_within_rel32_range() {
         unsafe {
-            let target = VirtualAlloc(ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
-                as *mut u8;
+            // A target 4 GB or more above where the system places an
+            // allocation on its own, so only a search around the target can
+            // end up in range.
+            let anywhere = VirtualAlloc(ptr::null(), 4096, MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert_ne!(anywhere, 0, "probe allocation failed");
+            let mut target = ptr::null_mut();
+            for step in 0..256usize {
+                let base = anywhere + 0x1_0000_0000 + step * 0x10000;
+                target = VirtualAlloc(base as _, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
+                    as *mut u8;
+                if !target.is_null() {
+                    break;
+                }
+            }
             assert!(!target.is_null(), "target allocation failed");
 
             let tramp = TrampolineAlloc::alloc_nearby_trampoline(target, 64)
@@ -426,6 +438,7 @@ mod tests {
                 "trampoline too far away: distance={distance}"
             );
 
+            assert_ne!(VirtualFree(anywhere as _, 0, MEM_RELEASE), 0);
             let free_ok = VirtualFree(target as _, 0, MEM_RELEASE);
             assert_ne!(free_ok, 0, "failed to free target allocation");
         }
@@ -522,10 +535,7 @@ mod tests {
                     break;
                 }
             }
-            if target.is_null() {
-                eprintln!("no free low page to test with; skipping");
-                return;
-            }
+            assert!(!target.is_null(), "no free page below 16 MB to test with");
 
             let tramp = TrampolineAlloc::alloc_nearby(target, 64);
             let free_ok = VirtualFree(target as _, 0, MEM_RELEASE);

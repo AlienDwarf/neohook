@@ -915,18 +915,26 @@ mod tests {
         // restoring on this and subsequent sweeps.
         page.write(&[0x90, 0x90, 0x90, 0x90, 0x90]);
         let restored = wait_until(Duration::from_secs(5), || page.read(5) == patched);
+        // As above: the restored bytes become visible before the counter bump,
+        // so wait for the count rather than reading it immediately.
+        let counted = wait_until(Duration::from_secs(3), || wd.restorations() >= 1);
+
+        // The first restore is written before the callback runs. Only a second
+        // one shows that the thread outlived the panic.
+        page.write(&[0x90, 0x90, 0x90, 0x90, 0x90]);
+        let restored_again = wait_until(Duration::from_secs(5), || page.read(5) == patched);
+        let counted_again = wait_until(Duration::from_secs(3), || wd.restorations() >= 2);
 
         std::panic::set_hook(prev);
 
+        assert!(restored, "the tampered bytes were not restored");
         assert!(
-            restored,
-            "watchdog must keep restoring despite a panicking callback"
-        );
-        // As above: the restored bytes become visible before the counter bump,
-        // so wait for the count rather than reading it immediately.
-        assert!(
-            wait_until(Duration::from_secs(3), || wd.restorations() >= 1),
+            counted,
             "a restoration should be counted despite the panicking callback"
+        );
+        assert!(
+            restored_again && counted_again,
+            "watchdog must keep restoring despite a panicking callback"
         );
     }
 }

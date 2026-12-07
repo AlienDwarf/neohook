@@ -604,12 +604,19 @@ mod tests {
         let t = last as *const () as *const u8;
         let d = detour as *const () as *const u8;
         let hook = unsafe { Int3Hook::install(t, d) }.expect("install");
-        assert_ne!(lock_manager().handler, 0, "handler registered while hooked");
+        let handler = lock_manager().handler;
+        assert_ne!(handler, 0, "handler registered while hooked");
         hook.unhook().unwrap();
         assert_eq!(
             lock_manager().handler,
             0,
             "handler removed with the last hook"
+        );
+        // The system no longer knows the handle either.
+        assert_eq!(
+            unsafe { RemoveVectoredExceptionHandler(handler as *mut _) },
+            0,
+            "handler was still registered with the system"
         );
     }
 
@@ -752,23 +759,27 @@ mod tests {
         }
 
         let d = detour as *const () as *const u8;
-        let targets: [*const u8; 6] = [
-            f0 as *const () as *const u8,
-            f1 as *const () as *const u8,
-            f2 as *const () as *const u8,
-            f3 as *const () as *const u8,
-            f4 as *const () as *const u8,
-            f5 as *const () as *const u8,
-        ];
+        // Called through pointers so every call goes to the patched entry.
+        let targets: [extern "system" fn() -> u32; 6] = [f0, f1, f2, f3, f4, f5];
 
         let mut hooks = Vec::new();
         for t in targets {
+            let t = t as *const () as *const u8;
             hooks.push(unsafe { Int3Hook::install(t, d) }.expect("install beyond four slots"));
         }
-        assert_eq!(hooks.len(), 6, "all six hooks installed without a slot cap");
+        for t in targets {
+            assert_eq!(
+                std::hint::black_box(t)(),
+                9999,
+                "every hook redirects at once"
+            );
+        }
 
         for h in hooks.drain(..) {
             h.unhook().unwrap();
+        }
+        for (i, t) in targets.into_iter().enumerate() {
+            assert_eq!(std::hint::black_box(t)(), 10 + i as u32, "restored");
         }
     }
 }

@@ -210,11 +210,18 @@ mod tests {
     }
 
     #[test]
-    fn emit_uses_the_default_sink_when_cleared() {
-        // No panic / no capture when no sink is installed: emit must fall back to
-        // the default writer rather than dereferencing a null sink.
+    fn cleared_sink_gets_no_more_records() {
+        // Once the sink is cleared, emit falls back to the default writer: the
+        // record goes to stderr and the old sink does not see it.
+        set_sink(capturing_sink);
         clear_sink();
         record("lonely", "1", "1");
+
+        let lines = CAPTURED.lock().unwrap().clone();
+        assert!(
+            !lines.iter().any(|l| l.starts_with("lonely(")),
+            "cleared sink was still called: {lines:?}"
+        );
     }
 
     fn panicking_sink(_record: &TraceRecord) {

@@ -714,21 +714,24 @@ mod tests {
         );
 
         let lines = TRACE_LINES.lock().unwrap().clone();
-        // The record must name the function, carry hex register values, and mark
-        // the entry-time snapshot (no return value).
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.starts_with("raw_traced(") && l.contains("0x") && l.contains("<entry>")),
-            "expected a raw trace line, got {lines:?}"
-        );
+        // The record must name the function, carry the two requested register
+        // values as hex, and mark the entry-time snapshot (no return value).
+        let values: Vec<&str> = lines
+            .iter()
+            .find_map(|l| l.strip_prefix("raw_traced(")?.strip_suffix(") -> <entry>"))
+            .unwrap_or_else(|| panic!("expected a raw trace line, got {lines:?}"))
+            .split(", ")
+            .collect();
+        assert_eq!(values.len(), 2, "args = 2 logs two registers: {lines:?}");
+        assert!(values.iter().all(|v| v.starts_with("0x")), "{lines:?}");
         // Only on x86_64 are the integer arguments passed in the captured
         // registers (rcx/rdx); on x86 they are stack-passed and not reachable
         // from a mid-hook context (see trace::raw_arg_values).
         #[cfg(target_arch = "x86_64")]
-        assert!(
-            lines.iter().any(|l| l.contains("0x10, 0x20")),
-            "x86_64 should capture the Win64 argument registers, got {lines:?}"
+        assert_eq!(
+            values,
+            ["0x10", "0x20"],
+            "x86_64 should capture the Win64 argument registers"
         );
 
         crate::trace::clear_sink();

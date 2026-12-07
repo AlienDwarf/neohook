@@ -347,6 +347,7 @@ fn wide_to_string(buf: &[u16]) -> String {
 mod tests {
     use super::*;
     use crate::module;
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
 
     #[test]
     fn enumerate_modules_includes_kernel32() {
@@ -379,11 +380,15 @@ mod tests {
 
     #[test]
     fn get_entry_point_null_returns_main_executable_entry() {
-        let entry = get_entry_point(std::ptr::null_mut());
-        assert!(
-            entry.is_some(),
-            "null handle should resolve the main executable entry point"
-        );
+        let entry = get_entry_point(std::ptr::null_mut())
+            .expect("null handle should resolve the main executable entry point");
+
+        // AddressOfEntryPoint, read straight from the executable's headers. It
+        // sits 0x28 bytes into the NT headers for PE32 and PE32+ alike.
+        let base = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+        let nt = base + unsafe { *((base + 0x3C) as *const u32) } as usize;
+        let rva = unsafe { *((nt + 0x28) as *const u32) } as usize;
+        assert_eq!(entry as usize, base + rva);
     }
 
     #[test]
@@ -398,8 +403,10 @@ mod tests {
             .find(|e| e.name.as_deref() == Some("GetProcAddress"))
             .expect("GetProcAddress should be exported");
 
-        assert!(!gpa.address.is_null(), "export address must not be null");
         assert!(gpa.forwarder.is_none(), "GetProcAddress is not a forwarder");
+        let resolved = unsafe { GetProcAddress(h, c"GetProcAddress".as_ptr().cast()) }
+            .expect("GetProcAddress resolves");
+        assert_eq!(gpa.address as usize, resolved as usize);
     }
 
     #[test]
@@ -413,6 +420,18 @@ mod tests {
             !imports.is_empty(),
             "the test executable should import something"
         );
+
+        // This test calls GetModuleHandleW itself, so the import is there and
+        // is reported with the address the loader bound it to.
+        let import = imports
+            .iter()
+            .find(|i| i.name.as_deref() == Some("GetModuleHandleW"))
+            .expect("GetModuleHandleW is imported");
+        assert!(import.dll.eq_ignore_ascii_case("kernel32.dll"));
+        let kernel32 = module::get_module_handle("kernel32.dll").expect("kernel32 handle");
+        let resolved = unsafe { GetProcAddress(kernel32, c"GetModuleHandleW".as_ptr().cast()) }
+            .expect("GetModuleHandleW resolves");
+        assert_eq!(import.address as usize, resolved as usize);
     }
 
     #[test]

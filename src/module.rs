@@ -114,6 +114,7 @@ pub fn get_module_handle(module_name: &str) -> Option<HMODULE> {
 #[cfg(test)]
 mod tests {
     use windows_sys::Win32::Foundation::HMODULE;
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
 
     use crate::module;
 
@@ -128,6 +129,12 @@ mod tests {
             size > 0x10000,
             "kernel32.dll size looks implausibly small: {size}"
         );
+
+        // SizeOfImage, read straight from the headers. It sits 0x50 bytes
+        // into the NT headers for PE32 and PE32+ alike.
+        let base = h_kernel32 as usize;
+        let nt = base + unsafe { *((base + 0x3C) as *const u32) } as usize;
+        assert_eq!(size, unsafe { *((nt + 0x50) as *const u32) });
     }
 
     #[test]
@@ -147,10 +154,32 @@ mod tests {
         let addr = module::find_function("kernel32.dll", "GetTickCount")
             .expect("expected GetTickCount to be found in kernel32.dll");
 
-        assert!(
-            !addr.is_null(),
-            "resolved function pointer must not be null"
-        );
+        assert_eq!(addr as usize, get_tick_count() as usize);
+    }
+
+    /// `kernel32!GetTickCount` as the loader resolves it.
+    fn get_tick_count() -> *const u8 {
+        let h_kernel32 =
+            module::get_module_handle("kernel32.dll").expect("failed to get kernel32.dll handle");
+        let addr = unsafe { GetProcAddress(h_kernel32, c"GetTickCount".as_ptr().cast()) };
+        addr.expect("GetTickCount resolves") as *const u8
+    }
+
+    #[test]
+    fn find_function_by_ordinal_resolves_the_export_with_that_ordinal() {
+        let h_kernel32 =
+            module::get_module_handle("kernel32.dll").expect("failed to get kernel32.dll handle");
+        let exports =
+            unsafe { crate::introspect::enumerate_exports(h_kernel32) }.expect("kernel32 exports");
+        let ordinal = exports
+            .iter()
+            .find(|e| e.name.as_deref() == Some("GetTickCount"))
+            .expect("GetTickCount is exported")
+            .ordinal;
+
+        let addr = module::find_function_by_ordinal("kernel32.dll", ordinal as u16)
+            .expect("the ordinal of GetTickCount resolves");
+        assert_eq!(addr as usize, get_tick_count() as usize);
     }
 
     #[test]
