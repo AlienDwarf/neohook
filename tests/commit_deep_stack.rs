@@ -13,15 +13,20 @@
 //! only covers a window above each stack pointer misses one below a deep call
 //! chain, and the thread faults the moment it returns.
 //!
+//! With hardware shadow stacks (link the tests with `/CETCOMPAT`) a return
+//! address cannot be redirected: the shadow copy keeps the old one and the
+//! thread is terminated when it returns. The commit must fail there instead.
+//!
 //! The scenario runs in a child process so that fault is reported as a test
 //! failure instead of taking the test runner down with it.
 
-use neohook::DetourTransaction;
+use neohook::{DetourError, DetourTransaction};
 use std::arch::naked_asm;
 use std::hint::black_box;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 const CHILD_ENV: &str = "NEOHOOK_COMMIT_DEEP_STACK_CHILD";
 const TEST_NAME: &str = "install_redirects_a_return_address_below_a_deep_call_chain";
@@ -101,8 +106,34 @@ unsafe extern "C" fn deep_target(_callee: unsafe extern "C" fn()) -> u32 {
     );
 }
 
+unsafe extern "C" fn noop() {}
+
 extern "C" fn deep_detour(_callee: unsafe extern "C" fn()) -> u32 {
     2
+}
+
+unsafe extern "system" {
+    fn GetProcessMitigationPolicy(
+        process: *mut core::ffi::c_void,
+        policy: i32,
+        buffer: *mut core::ffi::c_void,
+        length: usize,
+    ) -> i32;
+}
+
+/// Whether this process runs with hardware shadow stacks.
+fn shadow_stacks_enabled() -> bool {
+    const USER_SHADOW_STACK_POLICY: i32 = 15;
+    let mut flags = 0u32;
+    let ok = unsafe {
+        GetProcessMitigationPolicy(
+            GetCurrentProcess(),
+            USER_SHADOW_STACK_POLICY,
+            (&mut flags as *mut u32).cast(),
+            std::mem::size_of::<u32>(),
+        )
+    };
+    ok != 0 && flags & 1 != 0
 }
 
 fn scenario() {
@@ -123,7 +154,7 @@ fn scenario() {
         deep_detour as *const () as *const u8,
     )
     .expect("attach the deep target");
-    let hooks = tx.commit().expect("commit the deep target");
+    let result = tx.commit();
 
     // Returning into the overwritten bytes faults and kills the child.
     RELEASE.store(true, Ordering::Release);
@@ -133,7 +164,26 @@ fn scenario() {
         1,
         "the worker must finish the original call"
     );
-    drop(hooks);
+
+    if shadow_stacks_enabled() {
+        let Err(DetourError::CommitFailed { source, .. }) = result else {
+            panic!("the commit rewrote a return address under a shadow stack");
+        };
+        assert!(
+            matches!(*source, DetourError::RelocationFailed),
+            "unexpected cause: {source:?}"
+        );
+        assert_eq!(
+            unsafe { deep_target(noop) },
+            1,
+            "the failed commit left its hook"
+        );
+    } else {
+        let hooks = result.expect("commit the deep target");
+        assert_eq!(unsafe { deep_target(noop) }, 2);
+        drop(hooks);
+        assert_eq!(unsafe { deep_target(noop) }, 1);
+    }
 }
 
 #[test]

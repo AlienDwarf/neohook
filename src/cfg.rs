@@ -186,13 +186,45 @@ fn detect_enforced() -> bool {
     ok != 0 && (flags & ENABLE_CONTROL_FLOW_GUARD) != 0
 }
 
-/// Resolves everything [`register_valid_target`] looks up lazily, so a later
-/// call does no first-time initialization (a module lookup takes the loader
-/// lock) while a transaction holds other threads suspended.
+/// `ProcessUserShadowStackPolicy` selector for `GetProcessMitigationPolicy`.
+const PROCESS_USER_SHADOW_STACK_POLICY: i32 = 15;
+
+/// Bit 0 of `PROCESS_MITIGATION_USER_SHADOW_STACK_POLICY` - `EnableUserShadowStack`.
+const ENABLE_USER_SHADOW_STACK: u32 = 0x0000_0001;
+
+/// Whether the process runs with hardware shadow stacks (CET).
+///
+/// Every return address then has a copy the process cannot write. A return
+/// address rewritten on the stack no longer matches it, and the thread is
+/// terminated when it returns.
+pub(crate) fn shadow_stacks_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let Some(query) = get_mitigation_policy() else {
+            return false;
+        };
+        let mut flags: u32 = 0;
+        let ok = unsafe {
+            query(
+                GetCurrentProcess(),
+                PROCESS_USER_SHADOW_STACK_POLICY,
+                (&mut flags as *mut u32).cast(),
+                core::mem::size_of::<u32>(),
+            )
+        };
+        ok != 0 && (flags & ENABLE_USER_SHADOW_STACK) != 0
+    })
+}
+
+/// Resolves everything [`register_valid_target`] and
+/// [`shadow_stacks_enabled`] look up lazily, so a later call does no
+/// first-time initialization (a module lookup takes the loader lock) while a
+/// transaction holds other threads suspended.
 pub(crate) fn prepare() {
     if is_enforced() {
         let _ = set_valid_targets();
     }
+    let _ = shadow_stacks_enabled();
 }
 
 /// Marks `entry` as a valid Control Flow Guard indirect-call target.

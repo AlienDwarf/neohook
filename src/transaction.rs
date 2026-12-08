@@ -1531,6 +1531,15 @@ impl TransactionCore {
     /// - Any error produced while redirecting threads or applying hooks.
     ///
     /// On success, all suspended threads are resumed and the transaction is finalized.
+    ///
+    /// # Limits
+    ///
+    /// - Only the stack a thread is running on is read. A fiber or coroutine
+    ///   that is switched out while it waits in a call made from the
+    ///   overwritten bytes is not found, and returns into the jump.
+    /// - With hardware shadow stacks (CET) a return address cannot be
+    ///   redirected. A commit that finds one into the overwritten bytes fails
+    ///   with `DetourError::RelocationFailed`.
     pub fn commit(&mut self) -> Result<Vec<Hook>, DetourError> {
         if !self.is_pending {
             return Err(DetourError::NotStarted);
@@ -2041,6 +2050,11 @@ impl TransactionCore {
                     if let Some(new_return_addr) =
                         Self::map_redirect_address_exact(data, stack_value)?
                     {
+                        // The shadow stack keeps the old address and cannot be
+                        // written, so the thread would be terminated on return.
+                        if crate::cfg::shadow_stacks_enabled() {
+                            return Err(DetourError::RelocationFailed);
+                        }
                         if self.redirected_stacks.len() == self.redirected_stacks.capacity() {
                             return Err(DetourError::RelocationFailed);
                         }
