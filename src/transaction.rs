@@ -1971,16 +1971,23 @@ impl TransactionCore {
             const WORD: usize = std::mem::size_of::<usize>();
             let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
             let mbi_size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
+            // A stack that cannot be read may hold a return address into the
+            // bytes about to be overwritten.
+            let unreadable = || DetourError::ThreadContextUnavailable {
+                thread_id: GetThreadId(h_thread),
+            };
             if VirtualQuery(stack_ptr as *const _, &mut mbi, mbi_size) == 0 {
-                return Ok(());
+                return Err(unreadable());
             }
             let stack_allocation = mbi.AllocationBase as usize;
             let mut scanned = 0usize;
             let mut region = stack_ptr;
             loop {
-                if VirtualQuery(region as *const _, &mut mbi, mbi_size) == 0
-                    || mbi.AllocationBase as usize != stack_allocation
-                {
+                if VirtualQuery(region as *const _, &mut mbi, mbi_size) == 0 {
+                    return Err(unreadable());
+                }
+                // Past the end of the stack reservation.
+                if mbi.AllocationBase as usize != stack_allocation {
                     break;
                 }
                 let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
