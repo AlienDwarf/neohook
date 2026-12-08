@@ -555,6 +555,42 @@ namespace neohook
         }
 
         /**
+         * @brief Queues a redirect-only inline hook without a trampoline.
+         *
+         * For detours that never call the original: get_original_ptr()
+         * returns null for this hook.
+         */
+        void attach_patch(void *target, const void *detour)
+        {
+            if (!tx_)
+                throw std::runtime_error("NeoHook: Transaction is no longer valid");
+
+            if (!detours_transaction_attach_patch(tx_, static_cast<uint8_t *>(target),
+                                                  static_cast<const uint8_t *>(detour)))
+            {
+                throw std::runtime_error("NeoHook: Failed to attach patch hook");
+            }
+        }
+
+        /**
+         * @brief Queues a redirect-only inline hook in the padding before @p target.
+         *
+         * Writes the jump to @p detour into the int3 / nop padding in front of
+         * the function and a two-byte jump at its entry.
+         */
+        void attach_hotpatch(void *target, const void *detour)
+        {
+            if (!tx_)
+                throw std::runtime_error("NeoHook: Transaction is no longer valid");
+
+            if (!detours_transaction_attach_hotpatch(tx_, static_cast<uint8_t *>(target),
+                                                     static_cast<const uint8_t *>(detour)))
+            {
+                throw std::runtime_error("NeoHook: Failed to attach hot-patch hook");
+            }
+        }
+
+        /**
          * @brief Queues one hook from an existing HookGuard to be removed on commit.
          *
          * The other hooks in @p guard keep their indices; the removed slot stays

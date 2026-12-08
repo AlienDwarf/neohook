@@ -502,6 +502,40 @@ int32_t detours_transaction_update_thread(DetourTransaction *tx, uint32_t thread
 uint8_t *detours_transaction_attach(DetourTransaction *tx, uint8_t *target, const uint8_t *detour);
 
 /**
+ * Attaches a redirect-only inline detour: a jump to `detour` over the entry
+ * of `target`, without a trampoline. The original cannot be called, and
+ * `detours_handle_get_original_ptr()` returns null for this hook.
+ *
+ * Returns `1` on success and `0` on failure.
+ *
+ * # Safety
+ * `tx` must be a valid transaction pointer previously returned by
+ * `detours_transaction_begin()`.
+ * `target` and `detour` must be valid pointers to the target function and
+ * detour function, respectively.
+ */
+int32_t detours_transaction_attach_patch(DetourTransaction *tx,
+                                         uint8_t *target,
+                                         const uint8_t *detour);
+
+/**
+ * Attaches a redirect-only inline detour that writes the jump to `detour`
+ * into the `int3` / `nop` padding in front of `target` and a two-byte jump at
+ * its entry. Fails if the function is not preceded by enough padding.
+ *
+ * Returns `1` on success and `0` on failure.
+ *
+ * # Safety
+ * `tx` must be a valid transaction pointer previously returned by
+ * `detours_transaction_begin()`.
+ * `target` and `detour` must be valid pointers to the target function and
+ * detour function, respectively.
+ */
+int32_t detours_transaction_attach_hotpatch(DetourTransaction *tx,
+                                            uint8_t *target,
+                                            const uint8_t *detour);
+
+/**
  * Queues a single hook from an opaque hook handle to be detached when the
  * transaction commits.
  *
@@ -564,6 +598,10 @@ uintptr_t detours_handle_len(void *handle);
  *
  * For inline hooks, this is the trampoline entry managed by NeoHook.
  * For IAT hooks, this is the original imported function pointer.
+ *
+ * Returns null for a redirect-only inline hook
+ * (`detours_transaction_attach_patch()`,
+ * `detours_transaction_attach_hotpatch()`), which has no trampoline.
  *
  * Returns null if `handle` is null, if `idx` is out of bounds or if the hook
  * at `idx` was detached.

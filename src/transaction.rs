@@ -102,6 +102,14 @@ enum TargetKind {
     /// hooked again, the old gateway must be removed from the managed gateway
     /// registry and restored on unhook.
     ManagedGateway,
+
+    /// A redirect-only patch: no trampoline exists, so the original function
+    /// cannot be called and no thread can be moved out of the patched bytes.
+    ///
+    /// `entry` is the offset of the function entry inside the patched range:
+    /// 0 for a jump written over the entry, the length of the long jump for a
+    /// hot patch, whose range starts in the padding before the function.
+    Patch { entry: usize },
 }
 
 /// Prepared metadata for a pending inline hook.
@@ -189,6 +197,8 @@ impl Hook {
     /// For inline hooks, this is the trampoline entry managed by NeoHook.
     /// For IAT hooks, this is the original imported function pointer that was
     /// stored in the import table before patching.
+    ///
+    /// Null for a redirect-only inline hook; see [`Self::has_original`].
     pub fn original_ptr(&self) -> *const u8 {
         match self {
             Hook::Inline(h) => h.original_ptr(),
@@ -196,6 +206,18 @@ impl Hook {
             Hook::Eat(h) => h.original_ptr(),
             Hook::Vtable(h) => h.original_ptr(),
             Hook::VtableInstance(h) => h.original_ptr(),
+        }
+    }
+
+    /// Returns whether [`Self::original_ptr`] names a callable original.
+    ///
+    /// This is `false` only for the redirect-only inline hooks queued with
+    /// [`TransactionCore::attach_patch`] and
+    /// [`TransactionCore::attach_hotpatch`], which build no trampoline.
+    pub fn has_original(&self) -> bool {
+        match self {
+            Hook::Inline(h) => h.has_original(),
+            _ => true,
         }
     }
 
@@ -298,9 +320,18 @@ pub struct InlineHook {
 
 impl InlineHook {
     /// Returns the original function pointer for this inline hook, which is the address of the trampoline.
+    ///
+    /// Null for a redirect-only hook ([`TransactionCore::attach_patch`],
+    /// [`TransactionCore::attach_hotpatch`]), which has no trampoline.
     pub fn original_ptr(&self) -> *const u8 {
         // .ptr is  *mut u8, we cast to *const u8
         self.trampoline.ptr as *const u8
+    }
+
+    /// Returns whether this hook has a trampoline to call the original
+    /// through. Redirect-only hooks have none.
+    pub fn has_original(&self) -> bool {
+        !self.trampoline.ptr.is_null()
     }
 
     /// Returns whether the detour is currently installed at the target.
@@ -910,21 +941,188 @@ impl TransactionCore {
 
     /// Applies the same-target rule to an inline hook already queued on
     /// `target`: the same detour reuses it, a different one is rejected.
+    ///
+    /// A queued redirect-only hook has no gateway to hand out, so a caller
+    /// that needs one (`needs_gateway`) is rejected as well.
     fn queued_inline(
         &self,
         target: *mut u8,
         detour: *const u8,
+        needs_gateway: bool,
     ) -> Option<Result<*mut u8, DetourError>> {
         self.pending_hooks.iter().find_map(|pending| match pending {
             PendingHook::Inline(existing) if existing.target == target => {
-                Some(if existing.detour == detour {
-                    Ok(existing.trampoline.ptr)
-                } else {
-                    Err(DetourError::InvalidParameter)
-                })
+                let gateway = existing.trampoline.ptr;
+                Some(
+                    if existing.detour != detour || (needs_gateway && gateway.is_null()) {
+                        Err(DetourError::InvalidParameter)
+                    } else {
+                        Ok(gateway)
+                    },
+                )
             }
             _ => None,
         })
+    }
+
+    /// Queues a redirect-only inline hook: the entry of `target` is overwritten
+    /// with a jump to `detour` and no trampoline is built.
+    ///
+    /// Use this for a detour that never calls the original. Nothing is
+    /// allocated or relocated, so neither [`DetourError::AllocationFailed`] nor
+    /// [`DetourError::RelocationFailed`] can come from this call. The committed
+    /// [`Hook`] reports `has_original() == false` and a null `original_ptr()`.
+    ///
+    /// Jump thunks are followed as in [`Self::attach`]. Queuing the same target
+    /// with the same detour twice yields one hook.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(DetourError::NotStarted)` if the transaction is no longer
+    /// pending.
+    ///
+    /// Returns `Err(DetourError::InvalidParameter)` if a pointer is null, if
+    /// the function is too short for the jump, if `target` already carries an
+    /// inline hook or is a NeoHook gateway, or if the same target is queued
+    /// with a different detour.
+    ///
+    /// The commit fails with [`DetourError::RelocationFailed`] if a thread is
+    /// executing inside the overwritten bytes, or is going to return into
+    /// them: without a trampoline there is nowhere to move it.
+    ///
+    /// # Safety
+    /// The caller must ensure that `target` and `detour` are valid pointers.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn attach_patch(&mut self, target: *mut u8, detour: *const u8) -> Result<(), DetourError> {
+        self.attach_patch_inner(target, detour, false)
+    }
+
+    /// Queues a redirect-only inline hook that needs only two bytes at the
+    /// function entry.
+    ///
+    /// The jump to `detour` is written into the `int3` / `nop` padding in
+    /// front of the function, and the entry gets a two-byte jump back to it.
+    /// This is the layout MSVC's `/hotpatch` reserves room for. It needs 5
+    /// bytes of padding, or 14 on x86_64 when `detour` is more than 2 GB away.
+    ///
+    /// Like [`Self::attach_patch`], no trampoline is built. The committed
+    /// [`InlineHook`] covers the padding and the entry: its `target` is the
+    /// address of the long jump, not of the function.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::attach_patch`]; `Err(DetourError::InvalidParameter)` also if
+    /// the function is not preceded by enough padding.
+    ///
+    /// # Safety
+    /// The caller must ensure that `target` and `detour` are valid pointers.
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn attach_hotpatch(
+        &mut self,
+        target: *mut u8,
+        detour: *const u8,
+    ) -> Result<(), DetourError> {
+        self.attach_patch_inner(target, detour, true)
+    }
+
+    fn attach_patch_inner(
+        &mut self,
+        target: *mut u8,
+        detour: *const u8,
+        hot: bool,
+    ) -> Result<(), DetourError> {
+        if !self.is_pending {
+            return Err(DetourError::NotStarted);
+        }
+        if target.is_null() || detour.is_null() {
+            return Err(DetourError::InvalidParameter);
+        }
+        // Nothing can chain onto a hook without a gateway, and a gateway is
+        // patched by chaining only.
+        if is_chained_gateway(target) || is_managed_gateway(target) {
+            return Err(DetourError::InvalidParameter);
+        }
+
+        let entry =
+            unsafe { crate::code::follow_jumps_until(target.cast_const(), live_patch_starts_at) };
+        if entry.is_null() {
+            return Err(DetourError::InvalidParameter);
+        }
+
+        // The long jump sits in front of the entry for a hot patch, on it
+        // otherwise.
+        let (start, jump_type, lead) = if hot {
+            let (jump_type, lead) = jump_for(entry.wrapping_sub(5), detour);
+            if (entry as usize) <= lead {
+                return Err(DetourError::InvalidParameter);
+            }
+            (entry.wrapping_sub(lead), jump_type, lead)
+        } else {
+            let (jump_type, _) = jump_for(entry, detour);
+            (entry, jump_type, 0)
+        };
+
+        if let Some(queued) = self.queued_inline(start, detour, false) {
+            return queued.map(|_| ());
+        }
+
+        let stolen_len = if hot {
+            let padding = unsafe {
+                disasm::readable_bytes_from(start) >= lead
+                    && std::slice::from_raw_parts(start as *const u8, lead)
+                        .iter()
+                        .all(|&byte| byte == 0xCC || byte == 0x90)
+            };
+            if !padding {
+                return Err(DetourError::InvalidParameter);
+            }
+            // The short jump may cut the first instruction: nothing runs past
+            // it. It must still not reach into the code after the function.
+            unsafe {
+                disasm::Disassembler::get_instruction_len(entry, HOTPATCH_ENTRY_LEN)
+                    .map_err(|_| DetourError::InvalidParameter)
+            }?;
+            if unsafe { disasm::Disassembler::branches_into(entry, HOTPATCH_ENTRY_LEN) } {
+                return Err(DetourError::InvalidParameter);
+            }
+            lead + HOTPATCH_ENTRY_LEN
+        } else {
+            let (_, required_space) = jump_for(entry, detour);
+            let stolen_len = unsafe {
+                disasm::Disassembler::get_instruction_len(entry, required_space)
+                    .map_err(|_| DetourError::InvalidParameter)
+            }?;
+            if unsafe { disasm::Disassembler::branches_into(entry, stolen_len) } {
+                return Err(DetourError::InvalidParameter);
+            }
+            stolen_len
+        };
+
+        let overlaps_pending = self.pending_hooks.iter().any(|pending| {
+            matches!(pending, PendingHook::Inline(existing)
+                if ranges_overlap(existing.target as usize, existing.stolen_len, start as usize, stolen_len))
+        });
+        if overlaps_pending || overlaps_live_patch(start, stolen_len) {
+            return Err(DetourError::InvalidParameter);
+        }
+
+        self.pending_hooks.push(PendingHook::Inline(InlineData {
+            target: start,
+            detour,
+            trampoline: Trampoline {
+                ptr: std::ptr::null_mut(),
+                size: 0,
+            },
+            stolen_len,
+            jump_type,
+            orig_bytes: unsafe {
+                std::slice::from_raw_parts(start as *const u8, stolen_len).to_vec()
+            },
+            redirect_base: std::ptr::null_mut(),
+            target_kind: TargetKind::Patch { entry: lead },
+            redirect_map: None,
+        }));
+        Ok(())
     }
 
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -954,7 +1152,7 @@ impl TransactionCore {
             return Err(DetourError::InvalidParameter);
         }
         if follow_thunks && is_managed_gateway(target) {
-            if let Some(queued) = self.queued_inline(target, detour) {
+            if let Some(queued) = self.queued_inline(target, detour, true) {
                 return queued;
             }
 
@@ -1043,7 +1241,7 @@ impl TransactionCore {
         //   transaction. Reject it - stacking several detours on one function is
         //   done by chaining onto the returned gateway, not by re-attaching the
         //   same target.
-        if let Some(queued) = self.queued_inline(target, detour) {
+        if let Some(queued) = self.queued_inline(target, detour, true) {
             return queued;
         }
 
@@ -1853,7 +2051,9 @@ impl TransactionCore {
                     unregister_managed_gateway(inline.target);
                     add_gateway_dependent(inline.target);
                 }
-                register_managed_gateway(inline.trampoline.ptr);
+                if inline.has_original() {
+                    register_managed_gateway(inline.trampoline.ptr);
+                }
                 register_live_patch(inline.target, inline.stolen_len);
                 inline.published = true;
             }
@@ -1940,8 +2140,24 @@ impl TransactionCore {
             let target_start = data.target as usize;
             let target_end = target_start + data.stolen_len;
 
+            let patch_entry = match data.target_kind {
+                TargetKind::Patch { entry } => Some(target_start + entry),
+                _ => None,
+            };
+
             // 1. RIP Redirection
-            if original_rip >= target_start && original_rip < target_end {
+            //
+            // A redirect-only hook has no trampoline to continue in. A thread
+            // at the function entry runs the new jump; any other position in
+            // the patched bytes fails the commit.
+            if let Some(entry) = patch_entry {
+                if original_rip >= target_start
+                    && original_rip < target_end
+                    && original_rip != entry
+                {
+                    return Err(DetourError::RelocationFailed);
+                }
+            } else if original_rip >= target_start && original_rip < target_end {
                 let redirected_ip = Self::map_redirect_address_exact(data, original_rip)?
                     .ok_or(DetourError::RelocationFailed)?;
 
@@ -2044,6 +2260,15 @@ impl TransactionCore {
                             region_end,
                         )
                     {
+                        continue;
+                    }
+
+                    // Nothing is rewritten for a redirect-only hook: the entry
+                    // is a valid place to resume, the rest of the range is not.
+                    if let Some(entry) = patch_entry {
+                        if stack_value != entry {
+                            return Err(DetourError::RelocationFailed);
+                        }
                         continue;
                     }
 
@@ -2715,6 +2940,8 @@ impl TransactionCore {
 
                 Ok(Some(data.redirect_base as usize + new_rel as usize))
             }
+            // Handled by the caller: there is no trampoline to map into.
+            TargetKind::Patch { .. } => Err(DetourError::RelocationFailed),
         }
     }
 
@@ -3112,7 +3339,41 @@ fn inline_patch_bytes(data: &InlineData) -> Result<Vec<u8>, DetourError> {
     // stolen_len could be > patch_len, in that case we fill the rest with NOP 0x90 bytes
     let mut full_patch = vec![0x90u8; data.stolen_len];
     full_patch[..patch_len].copy_from_slice(&patch_buffer[..patch_len]); // E9 xx xx xx xx 90 90 90 90....
+
+    // A hot patch ends in the short jump at the function entry, back to the
+    // long jump in the padding.
+    if let TargetKind::Patch { entry } = data.target_kind
+        && entry != 0
+    {
+        if entry != patch_len || data.stolen_len != entry + HOTPATCH_ENTRY_LEN {
+            return Err(DetourError::InvalidParameter);
+        }
+        full_patch[entry] = 0xEB;
+        full_patch[entry + 1] = (data.stolen_len as u8).wrapping_neg();
+    }
     Ok(full_patch)
+}
+
+/// The two-byte `jmp rel8` a hot patch writes over the function entry.
+const HOTPATCH_ENTRY_LEN: usize = 2;
+
+/// Picks the jump that reaches `detour` from a jump written at `from`, and
+/// its length.
+fn jump_for(from: *const u8, detour: *const u8) -> (JumpType, usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let rel = (detour as i64).wrapping_sub(from as i64).wrapping_sub(5);
+        if (i32::MIN as i64..=i32::MAX as i64).contains(&rel) {
+            (JumpType::Relative5, 5)
+        } else {
+            (JumpType::Absolute14, 14)
+        }
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        let _ = (from, detour);
+        (JumpType::Relative5, 5)
+    }
 }
 
 fn managed_gateways() -> &'static Mutex<HashSet<usize>> {
