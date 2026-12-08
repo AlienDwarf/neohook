@@ -43,7 +43,7 @@
 //! By default the detour *continues* the original function: after the handler
 //! returns, the stub runs the relocated stolen bytes and resumes at
 //! `target + stolen_len`. A handler can instead **redirect control flow** by
-//! setting [`HookContext::redirect_rip`] (`redirect_eip` on x86) to a code
+//! setting `HookContext::redirect_rip` (`redirect_eip` on x86) to a code
 //! address. When that field is non-zero, the stub restores the (possibly
 //! modified) register/XMM state and jumps straight there, **skipping the stolen
 //! instructions entirely**. The handler-chosen target therefore executes with
@@ -148,7 +148,7 @@ pub struct Xmm {
 ///
 /// `redirect_rip` is **0 on entry**. Leave it 0 to continue the original
 /// function normally; set it to a code address to redirect control flow there
-/// instead (see the [module docs](self#control-flow-redirect)).
+/// instead.
 #[cfg(target_arch = "x86_64")]
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -178,7 +178,7 @@ pub struct HookContext {
     pub xmm: [Xmm; 16],
     /// Control-flow redirect target. `0` (the default) continues the original
     /// function; any other value is jumped to after the registers are restored,
-    /// skipping the stolen instructions. See the [module docs](self#control-flow-redirect).
+    /// skipping the stolen instructions.
     pub redirect_rip: u64,
 }
 
@@ -192,7 +192,7 @@ pub struct HookContext {
 ///
 /// `redirect_eip` is **0 on entry**. Leave it 0 to continue the original
 /// function normally; set it to a code address to redirect control flow there
-/// instead (see the [module docs](self#control-flow-redirect)).
+/// instead.
 #[cfg(target_arch = "x86")]
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -213,7 +213,7 @@ pub struct HookContext {
     pub xmm: [Xmm; 8],
     /// Control-flow redirect target. `0` (the default) continues the original
     /// function; any other value is jumped to after the registers are restored,
-    /// skipping the stolen instructions. See the [module docs](self#control-flow-redirect).
+    /// skipping the stolen instructions.
     pub redirect_eip: u32,
 }
 
@@ -363,7 +363,7 @@ impl MidHook {
     /// does **not** redirect - i.e. `target + stolen_len`, just past the bytes
     /// the patch overwrote.
     ///
-    /// A handler can set [`HookContext::redirect_rip`] (`redirect_eip` on x86)
+    /// A handler can set `HookContext::redirect_rip` (`redirect_eip` on x86)
     /// to this value to skip the patched region but otherwise let the function
     /// continue normally. Capture it at install time (e.g. into a `static`) so
     /// the handler can read it. Note this skips the *relocated stolen bytes*, so

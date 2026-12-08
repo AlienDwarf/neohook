@@ -342,7 +342,7 @@ pub unsafe fn scan_range_all(start: *const u8, len: usize, pattern: &Pattern) ->
 /// Resolves a signature inside a loaded module, returning the address of the
 /// first match in the module's executable regions.
 ///
-/// The module headers are validated through [`crate::pe`], and only committed,
+/// The module headers are validated through the `pe` module, and only committed,
 /// executable regions within the image are scanned - the natural home of the
 /// code a signature describes. Each region (a run of pages with the same
 /// protection) is scanned on its own, so a match that spans a protection
