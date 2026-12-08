@@ -36,6 +36,13 @@ const CONTEXT_FLAGS: u32 = windows_sys::Win32::System::Diagnostics::Debug::CONTE
 #[cfg(target_arch = "x86")]
 const CONTEXT_FLAGS: u32 = windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_ALL_X86;
 
+/// `ContextFlags` of a saved context that carries the instruction pointer.
+#[cfg(target_arch = "x86_64")]
+const CONTEXT_CONTROL: u32 = windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_CONTROL_AMD64;
+
+#[cfg(target_arch = "x86")]
+const CONTEXT_CONTROL: u32 = windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_CONTROL_X86;
+
 #[cfg(target_arch = "x86_64")]
 const MANAGED_GATEWAY_LEN: usize = 14;
 
@@ -1996,6 +2003,7 @@ impl TransactionCore {
                 }
                 let readable =
                     mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0;
+                let lowest = region;
                 let mut next_slot = region.next_multiple_of(WORD);
                 region = region_end;
                 if !readable {
@@ -2018,7 +2026,15 @@ impl TransactionCore {
                         1,
                     );
 
-                    if !Self::is_plausible_return_address(data, stack_value) {
+                    if !Self::is_plausible_return_address(data, stack_value)
+                        && !Self::is_saved_context_ip(
+                            data,
+                            stack_value,
+                            current_stack_addr,
+                            lowest,
+                            region_end,
+                        )
+                    {
                         continue;
                     }
 
@@ -2599,6 +2615,50 @@ impl TransactionCore {
         }
 
         false
+    }
+
+    /// Returns whether the stack word at `slot` is the instruction pointer of
+    /// a saved `CONTEXT` that lies in `lowest..region_end`.
+    ///
+    /// A thread that raised an exception on an instruction in the stolen range
+    /// keeps its context on the stack while the exception is dispatched, and
+    /// resumes at that instruction pointer when a handler continues. No `call`
+    /// precedes such an address, so the return address check does not see it.
+    fn is_saved_context_ip(
+        data: &InlineData,
+        value: usize,
+        slot: usize,
+        lowest: usize,
+        region_end: usize,
+    ) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        const IP: usize = std::mem::offset_of!(CONTEXT, Rip);
+        #[cfg(target_arch = "x86")]
+        const IP: usize = std::mem::offset_of!(CONTEXT, Eip);
+        // User-mode code segments: 64-bit, 32-bit under WOW64, native 32-bit.
+        #[cfg(target_arch = "x86_64")]
+        const USER_CS: [u16; 1] = [0x33];
+        #[cfg(target_arch = "x86")]
+        const USER_CS: [u32; 2] = [0x23, 0x1B];
+
+        let target_start = data.target as usize;
+        if value <= target_start || value >= target_start + data.stolen_len {
+            return false;
+        }
+        let Some(base) = slot.checked_sub(IP) else {
+            return false;
+        };
+        if base < lowest || base.saturating_add(std::mem::size_of::<CONTEXT>()) > region_end {
+            return false;
+        }
+        let context = base as *const CONTEXT;
+        let (flags, cs) = unsafe {
+            (
+                std::ptr::addr_of!((*context).ContextFlags).read_unaligned(),
+                std::ptr::addr_of!((*context).SegCs).read_unaligned(),
+            )
+        };
+        flags & CONTEXT_CONTROL == CONTEXT_CONTROL && USER_CS.contains(&cs)
     }
 
     fn map_redirect_address_exact(
