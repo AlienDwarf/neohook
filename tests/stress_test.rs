@@ -46,12 +46,14 @@ fn multithreaded_hook_stability() {
     let barrier = Arc::new(Barrier::new(THREAD_COUNT + 1));
     let stop_flag = Arc::new(AtomicBool::new(false));
     let success_count = Arc::new(AtomicUsize::new(0));
+    let hooked_count = Arc::new(AtomicUsize::new(0));
 
     let mut handles = Vec::new();
     for thread_index in 0..THREAD_COUNT {
         let barrier = Arc::clone(&barrier);
         let stop_flag = Arc::clone(&stop_flag);
         let success_count = Arc::clone(&success_count);
+        let hooked_count = Arc::clone(&hooked_count);
 
         handles.push(thread::spawn(move || {
             barrier.wait();
@@ -61,6 +63,9 @@ fn multithreaded_hook_stability() {
 
                 if result == BASE_RESULT || result == HOOKED_RESULT {
                     success_count.fetch_add(1, Ordering::Relaxed);
+                    if result == HOOKED_RESULT {
+                        hooked_count.fetch_add(1, Ordering::Relaxed);
+                    }
                 } else {
                     panic!("unexpected result {result} observed in worker thread {thread_index}");
                 }
@@ -84,10 +89,12 @@ fn multithreaded_hook_stability() {
         *ORG_HEAVY.write().unwrap() = Some(trampoline_fn);
 
         let hooks = session.commit().expect("failed to commit detour");
+        assert_eq!(heavy_computation(std::hint::black_box(10)), HOOKED_RESULT);
 
         thread::sleep(Duration::from_millis(10));
 
         drop(hooks);
+        assert_eq!(heavy_computation(std::hint::black_box(10)), BASE_RESULT);
     }
 
     stop_flag.store(true, Ordering::SeqCst);
@@ -99,6 +106,10 @@ fn multithreaded_hook_stability() {
     assert!(
         success_count.load(Ordering::SeqCst) > 0,
         "expected at least one successful call during the stress test"
+    );
+    assert!(
+        hooked_count.load(Ordering::SeqCst) > 0,
+        "no worker thread ever ran through the detour"
     );
 }
 

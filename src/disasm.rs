@@ -512,6 +512,8 @@ mod tests {
 
     #[test]
     fn relocate_appends_jump_back() {
+        use iced_x86::{Decoder, DecoderOptions};
+
         let code = [0x90u8, 0x90, 0x90, 0x90, 0x90];
         let mut tramp = [0u8; 64];
 
@@ -522,6 +524,23 @@ mod tests {
         assert!(
             written.written_len > code.len(),
             "expected appended jump-back"
+        );
+
+        // The jump follows the copied instructions and leads to the first
+        // byte that was not stolen.
+        let at = written.jmp_back_offset as usize;
+        assert_eq!(at, code.len());
+        let mut decoder = Decoder::with_ip(
+            Disassembler::bitness(),
+            &tramp[at..written.written_len],
+            tramp.as_ptr() as u64 + at as u64,
+            DecoderOptions::NONE,
+        );
+        let jump = decoder.decode();
+        assert_eq!(jump.mnemonic(), iced_x86::Mnemonic::Jmp);
+        assert_eq!(
+            jump.near_branch_target(),
+            code.as_ptr() as u64 + code.len() as u64
         );
     }
 
@@ -1041,13 +1060,7 @@ mod tests {
         let tramp = unsafe { arena.as_mut_ptr().add(4096) };
 
         let res = unsafe { Disassembler::relocate(src, tramp, 2) };
-        match res {
-            Err(_) => {} // refused - correct
-            Ok(map) => assert!(
-                !map.new_instruction_offsets.contains(&u32::MAX),
-                "relocate returned Ok with an un-encoded (u32::MAX) instruction offset"
-            ),
-        }
+        assert!(res.is_err(), "got {res:?}");
     }
 
     /// Deep random fuzzer: corpus-seeded mutations, many iterations. `#[ignore]`d

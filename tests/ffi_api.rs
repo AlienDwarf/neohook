@@ -9,7 +9,7 @@ use std::hint::black_box;
 use std::ptr;
 use windows_sys::Win32::Foundation::HMODULE;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 
 #[inline(never)]
 extern "system" fn target_func(a: i32) -> i32 {
@@ -24,6 +24,13 @@ extern "system" fn detour_func(a: i32) -> i32 {
 
 extern "system" fn dummy_iat_detour() -> u32 {
     0
+}
+
+const FAKE_PID: u32 = 0x1234_5678;
+
+#[inline(never)]
+extern "system" fn pid_detour() -> u32 {
+    black_box(FAKE_PID)
 }
 
 #[inline(never)]
@@ -54,22 +61,29 @@ extern "system" fn instance_detour() -> i32 {
 #[test]
 fn ffi_inline_transaction_happy_path_and_null_guards() {
     unsafe {
+        assert_eq!(target_func(1), 2);
+
         let tx = detours_transaction_begin();
         assert!(!tx.is_null());
 
         let trampoline =
             detours_transaction_attach(tx, target_func as *mut u8, detour_func as *const u8);
         assert!(!trampoline.is_null());
+        assert_eq!(target_func(1), 2, "nothing is patched before the commit");
 
         let handle = detours_transaction_commit(tx);
         assert!(!handle.is_null());
 
         assert_eq!(detours_handle_len(handle), 1);
+        assert_eq!(target_func(1), 101);
 
         let original = detours_handle_get_original_ptr(handle, 0);
-        assert!(!original.is_null());
+        assert_eq!(original, trampoline.cast_const());
+        let original: extern "system" fn(i32) -> i32 = std::mem::transmute(original);
+        assert_eq!(original(1), 2);
 
         assert_eq!(detours_handle_unhook_and_free(handle), 1);
+        assert_eq!(target_func(1), 2);
 
         assert!(
             detours_transaction_attach(ptr::null_mut(), ptr::null_mut(), ptr::null()).is_null()
@@ -176,53 +190,45 @@ fn ffi_iat_attach_rejects_invalid_module_handles() {
 }
 
 #[test]
-fn ffi_iat_attach_can_prepare_known_import_if_present() {
+fn ffi_iat_attach_redirects_an_import_and_restores_it() {
+    // Calling it here makes the test binary import it from kernel32.
+    let pid = unsafe { GetCurrentProcessId() };
+    assert_ne!(pid, 0);
+    assert_ne!(pid, FAKE_PID);
+
     let tx = detours_transaction_begin();
     assert!(!tx.is_null());
 
     let h_exe: HMODULE = unsafe { GetModuleHandleW(ptr::null()) };
     assert!(!h_exe.is_null());
 
-    let candidates = [
-        ("KERNEL32.dll", "GetProcAddress"),
-        ("KERNEL32.dll", "GetModuleHandleW"),
-        ("KERNEL32.dll", "TerminateProcess"),
-    ];
-
-    let mut attached = false;
-
-    for (dll, func) in candidates {
-        let dll = CString::new(dll).unwrap();
-        let func = CString::new(func).unwrap();
-
-        unsafe {
-            let ok = detours_transaction_attach_iat(
+    let dll = CString::new("KERNEL32.dll").unwrap();
+    let func = CString::new("GetCurrentProcessId").unwrap();
+    unsafe {
+        assert_eq!(
+            detours_transaction_attach_iat(
                 tx,
                 h_exe.cast(),
                 dll.as_ptr(),
                 func.as_ptr(),
-                dummy_iat_detour as *const u8,
-            );
-
-            if ok == 1 {
-                attached = true;
-                break;
-            }
-        }
-    }
-    unsafe {
-        if !attached {
-            assert_eq!(detours_transaction_abort(tx), 1);
-            return;
-        }
+                pid_detour as *const u8,
+            ),
+            1
+        );
+        assert_eq!(GetCurrentProcessId(), pid, "the slot changes on commit");
 
         let handle = detours_transaction_commit(tx);
         assert!(!handle.is_null());
-
         assert_eq!(detours_handle_len(handle), 1);
-        assert!(!detours_handle_get_original_ptr(handle, 0).is_null());
+        assert_eq!(GetCurrentProcessId(), FAKE_PID);
+
+        let original = detours_handle_get_original_ptr(handle, 0);
+        assert!(!original.is_null());
+        let original: extern "system" fn() -> u32 = std::mem::transmute(original);
+        assert_eq!(original(), pid);
 
         assert_eq!(detours_handle_unhook_and_free(handle), 1);
+        assert_eq!(GetCurrentProcessId(), pid);
     }
 }
 

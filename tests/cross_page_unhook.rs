@@ -39,10 +39,15 @@ fn unhook_restores_each_page_protection() {
         let target = base.add(0x1000 - 4);
         std::ptr::write_bytes(target, 0x90, 20);
         std::ptr::copy_nonoverlapping([0x31u8, 0xC0, 0xC3].as_ptr(), target.add(20), 3);
+        let original = std::slice::from_raw_parts(target, 23).to_vec();
+        let call: extern "C" fn() -> u32 = std::mem::transmute(target);
+        assert_eq!(call(), 0);
 
         let mut tx = DetourTransaction::begin();
         tx.attach(target, detour as *const u8).expect("attach");
         let hooks = tx.commit().expect("commit");
+        assert_eq!(call(), 7);
+        assert_ne!(std::slice::from_raw_parts(target, 5), &original[..5]);
 
         // The second page becomes read-execute while the hook is live.
         let second = base.add(0x1000);
@@ -63,6 +68,12 @@ fn unhook_restores_each_page_protection() {
             PAGE_EXECUTE_READ,
             "second page after unhook"
         );
+        assert_eq!(
+            std::slice::from_raw_parts(target, 23),
+            &original[..],
+            "bytes on both pages after unhook"
+        );
+        assert_eq!(call(), 0);
 
         assert_ne!(VirtualFree(base as _, 0, MEM_RELEASE), 0);
     }

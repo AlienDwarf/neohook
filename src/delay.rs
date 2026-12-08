@@ -461,6 +461,9 @@ unsafe extern "system" fn on_dll_notification(
     data: *const LdrDllNotificationData,
     _context: *mut c_void,
 ) {
+    #[cfg(test)]
+    tests::NOTIFICATIONS.fetch_add(1, Ordering::Relaxed);
+
     if reason != LDR_DLL_NOTIFICATION_REASON_UNLOADED || data.is_null() {
         return;
     }
@@ -566,7 +569,12 @@ fn install_ready_pending() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use windows_sys::Win32::Foundation::FreeLibrary;
     use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+
+    /// Calls the loader made into [`on_dll_notification`].
+    pub(super) static NOTIFICATIONS: AtomicUsize = AtomicUsize::new(0);
 
     unsafe extern "system" fn fake_time() -> u32 {
         0xABCD_1234
@@ -601,18 +609,34 @@ mod tests {
                 crate::int3::Int3HookError::AlreadyHooked
             ))
         ));
+        {
+            let mgr = lock_manager();
+            assert!(
+                !mgr.pending.iter().any(|p| p.func == "Beep"),
+                "the failed request stayed pending"
+            );
+            if mgr.pending.is_empty() {
+                assert!(
+                    mgr.ldr_hook.is_none(),
+                    "the LdrLoadDll hook outlived the only request"
+                );
+            }
+        }
         drop(blocker);
     }
 
     #[test]
     fn installs_when_module_is_loaded_later() {
-        // winmm.dll is usually not loaded into a fresh test process; registering
-        // first and loading afterwards exercises the LdrLoadDll path. (If it is
-        // already loaded, the immediate-install path still leaves the hook
-        // active, so the end-state assertions below hold either way.)
+        // Nothing else in the test process loads winmm.dll, so registering
+        // first and loading afterwards goes through the LdrLoadDll detour.
+        assert!(
+            crate::get_module_handle("winmm.dll").is_none(),
+            "winmm.dll is already loaded"
+        );
         let hook =
             unsafe { DelayHook::register("winmm.dll", "timeGetTime", fake_time as *const u8) }
                 .expect("register should succeed");
+        assert!(!hook.is_active(), "pending until the module is loaded");
 
         // Force the load; our LdrLoadDll detour installs the pending hook.
         let module = unsafe { LoadLibraryW(wide("winmm.dll").as_ptr()) };
@@ -653,11 +677,33 @@ mod tests {
             UNLOAD_NOTIFIED.load(Ordering::Acquire),
             "notification registered while a delay hook exists"
         );
+        let before = NOTIFICATIONS.load(Ordering::Relaxed);
+        load_and_free("msimg32.dll");
+        assert!(
+            NOTIFICATIONS.load(Ordering::Relaxed) > before,
+            "the loader does not call the notification"
+        );
+
         drop(hook);
         assert!(
             !UNLOAD_NOTIFIED.load(Ordering::Acquire),
             "notification unregistered with the last delay hook"
         );
+        let before = NOTIFICATIONS.load(Ordering::Relaxed);
+        load_and_free("msimg32.dll");
+        assert_eq!(
+            NOTIFICATIONS.load(Ordering::Relaxed),
+            before,
+            "the loader still calls the notification"
+        );
+    }
+
+    /// Loads a module nothing else in the test process holds and frees it
+    /// again, so the loader reports both events.
+    fn load_and_free(name: &str) {
+        let module = unsafe { LoadLibraryW(wide(name).as_ptr()) };
+        assert!(!module.is_null(), "{name} loads");
+        assert_ne!(unsafe { FreeLibrary(module) }, 0);
     }
 
     #[test]
@@ -684,7 +730,6 @@ mod tests {
 
     #[test]
     fn int3_handler_goes_with_a_delay_hook_whose_module_was_unloaded() {
-        use windows_sys::Win32::Foundation::FreeLibrary;
         // A module nothing else in the test process loads, so it really
         // unloads.
         let name = wide("msimg32.dll");

@@ -3,15 +3,15 @@
 
 #![cfg(windows)]
 
-//! Concurrency coverage for the process-wide transaction lock.
-//!
 //! Several threads install, verify, and remove hooks at the same time. NeoHook
 //! serializes the critical section of each transaction process-wide (mirroring
 //! Microsoft Detours' "one transaction at a time" model), so concurrent
 //! transactions must complete without corrupting each other's state.
 //!
-//! Each worker operates on its own thread-local object, so the only thing the
-//! threads contend on is the global transaction lock itself.
+//! Each worker operates on its own thread-local object and checks its own
+//! hook after every commit and every unhook. That the commits do not overlap
+//! is not observable from here; what is checked is that none of them loses
+//! or leaks a hook, deadlocks or crashes while the others run.
 
 use neohook::DetourTransaction;
 use std::sync::{Arc, Barrier};
@@ -37,7 +37,7 @@ unsafe fn call_slot0(obj: *const Object) -> i32 {
 }
 
 #[test]
-fn concurrent_transactions_are_serialized_and_safe() {
+fn concurrent_transactions_keep_their_hooks_apart() {
     const THREADS: usize = 8;
     const ITERATIONS: usize = 25;
 
@@ -49,7 +49,7 @@ fn concurrent_transactions_are_serialized_and_safe() {
 
         handles.push(thread::spawn(move || {
             // Thread-local table and object: nothing here is shared between
-            // threads except the global transaction lock inside NeoHook.
+            // threads except the state inside NeoHook.
             let mut vtable: [*mut u8; 1] = [base_method as *mut u8];
             let mut object = Object {
                 vptr: vtable.as_mut_ptr() as *mut u8,

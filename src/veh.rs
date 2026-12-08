@@ -687,12 +687,19 @@ mod tests {
         let t = slot_target_e as *const () as *const u8;
         let d = slot_detour as *const () as *const u8;
         let hook = unsafe { VehHook::install(t, d) }.expect("install");
-        assert_ne!(lock_manager().handler, 0, "handler registered while hooked");
+        let handler = lock_manager().handler;
+        assert_ne!(handler, 0, "handler registered while hooked");
         hook.unhook().unwrap();
         assert_eq!(
             lock_manager().handler,
             0,
             "handler removed with the last hook"
+        );
+        // The system no longer knows the handle either.
+        assert_eq!(
+            unsafe { RemoveVectoredExceptionHandler(handler as *mut _) },
+            0,
+            "handler was still registered with the system"
         );
     }
 

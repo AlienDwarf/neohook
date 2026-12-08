@@ -264,7 +264,8 @@ mod tests {
 
     #[test]
     fn register_null_target_is_false() {
-        set_enforcement(Some(false));
+        // Forced on, so the call is not already turned away for being off.
+        set_enforcement(Some(true));
         assert!(!register_valid_target(std::ptr::null()));
         set_enforcement(None);
     }
@@ -282,11 +283,10 @@ mod tests {
 
     #[test]
     #[cfg(target_arch = "x86_64")]
-    fn register_succeeds_when_forced_on() {
-        // Forcing CFG handling on in a non-CFG test process: the API call still
-        // runs against a real, executable, page-aligned region. We only assert it
-        // does not panic and returns a bool; success depends on the OS honoring
-        // the request for a non-CFG image.
+    fn forced_on_registration_does_not_fault() {
+        // Forcing CFG handling on in a non-CFG test process: the registration
+        // runs against a real, executable, page-aligned region. Whether the OS
+        // accepts it depends on the process, so the result is not checked.
         set_enforcement(Some(true));
         let region = unsafe {
             windows_sys::Win32::System::Memory::VirtualAlloc(

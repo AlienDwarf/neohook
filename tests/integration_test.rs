@@ -4,11 +4,6 @@
 #[cfg(all(test, windows))]
 mod tests {
     use neohook::{DetourError, DetourTransaction};
-    fn detour_1() -> i32 {
-        std::hint::black_box(100);
-        1
-    }
-
     #[inline(never)]
     fn target_for_abort(a: i32, b: i32) -> i32 {
         std::hint::black_box(a) + std::hint::black_box(b) + std::hint::black_box(0)
@@ -61,11 +56,5 @@ mod tests {
         hook.unhook().expect("unhook failed");
 
         assert_eq!(target_for_lifecycle(10, 10), 21);
-    }
-
-    #[test]
-    fn detour_helper_function_is_callable() {
-        let result = detour_1();
-        assert_eq!(result, 1);
     }
 }

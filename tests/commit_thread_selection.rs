@@ -238,8 +238,10 @@ fn c_transaction_commits_on_another_thread() {
     assert_eq!(plain_ffi(1), 3);
 }
 
+/// What the switch selects is checked next to the selection itself, in
+/// `src/transaction.rs`.
 #[test]
-fn c_suspend_threads_switch() {
+fn c_suspend_threads_return_codes() {
     unsafe {
         assert_eq!(
             detours_transaction_suspend_threads(std::ptr::null_mut(), 0),

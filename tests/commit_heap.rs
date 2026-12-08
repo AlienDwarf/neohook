@@ -187,13 +187,17 @@ extern "system" fn iat_detour() -> u32 {
     black_box(0)
 }
 
+#[inline(never)]
+extern "system" fn iat_companion(a: u32) -> u32 {
+    black_box(a).wrapping_mul(3).wrapping_add(4)
+}
+
 #[test]
 fn iat_commit_and_detach_do_not_touch_the_heap_while_threads_are_suspended() {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
-    // Called once here so the test binary imports it; nothing else calls it
-    // while the hook is active.
-    let pid = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessId() };
+    let pid = unsafe { GetCurrentProcessId() };
     assert_ne!(pid, 0);
     let exe = unsafe { GetModuleHandleW(std::ptr::null()) };
     assert!(!exe.is_null());
@@ -208,15 +212,25 @@ fn iat_commit_and_detach_do_not_touch_the_heap_while_threads_are_suspended() {
             iat_detour as *const u8,
         )
         .expect("attach_iat");
+        // A table write alone suspends nobody. The inline hook makes this
+        // commit freeze the other threads around the slot write as well.
+        tx.attach(iat_companion as *mut u8, commit_detour as *const u8)
+            .expect("attach");
         hooks = tx.commit().expect("commit");
     });
-    assert_eq!(hooks.len(), 1);
+    assert_eq!(hooks.len(), 2);
+    assert_eq!(unsafe { GetCurrentProcessId() }, 0, "import not redirected");
+    assert_eq!(iat_companion(1), 3);
 
     let detach_ops = heap_ops_while_frozen(|| {
         let mut tx = DetourTransaction::begin();
-        tx.detach(&mut hooks[0]).expect("detach");
+        for hook in hooks.iter_mut() {
+            tx.detach(hook).expect("detach");
+        }
         tx.commit().expect("detach commit");
     });
+    assert_eq!(unsafe { GetCurrentProcessId() }, pid, "import not restored");
+    assert_eq!(iat_companion(1), 7);
     drop(hooks);
 
     assert_eq!(

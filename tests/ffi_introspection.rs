@@ -16,7 +16,11 @@ use std::ffi::{CStr, CString};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::Foundation::HMODULE;
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+};
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
 // --- shared targets ----------------------------------------------------------
 
@@ -76,6 +80,18 @@ fn kernel32() -> HMODULE {
     h
 }
 
+/// `AddressOfEntryPoint` of the image at `base`, read from its headers.
+fn entry_point_from_headers(base: HMODULE) -> *mut u8 {
+    let base = base as *mut u8;
+    unsafe {
+        let nt = base.add(base.add(0x3C).cast::<u32>().read_unaligned() as usize);
+        // Signature (4) + file header (20), then 16 bytes into the optional
+        // header, for PE32 and PE32+ alike.
+        let rva = nt.add(4 + 20 + 16).cast::<u32>().read_unaligned();
+        base.add(rva as usize)
+    }
+}
+
 /// Builds an all-fixed IDA signature from the first `len` bytes at `addr`.
 fn signature_from(addr: *const u8, len: usize) -> CString {
     let bytes = unsafe { std::slice::from_raw_parts(addr, len) };
@@ -90,10 +106,35 @@ fn signature_from(addr: *const u8, len: usize) -> CString {
 // --- detours_code_from_pointer ----------------------------------------------
 
 #[test]
-fn ffi_code_from_pointer_handles_real_and_null() {
+fn ffi_code_from_pointer_follows_a_thunk_and_rejects_null() {
     unsafe {
-        let resolved = detours_code_from_pointer(scan_me as *const u8);
-        assert!(!resolved.is_null(), "a real code pointer must resolve");
+        let real = detours_code_from_pointer(scan_me as *const u8);
+        assert!(!real.is_null(), "a real code pointer must resolve");
+
+        // `jmp [slot]` with the slot holding the function, as an import thunk.
+        let stub = VirtualAlloc(
+            ptr::null(),
+            4096,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_EXECUTE_READWRITE,
+        ) as *mut u8;
+        assert!(!stub.is_null());
+        let slot = stub.add(16) as *mut usize;
+        slot.write(scan_me as *const () as usize);
+        stub.write(0xFF);
+        stub.add(1).write(0x25);
+        #[cfg(target_arch = "x86_64")]
+        stub.add(2).cast::<i32>().write_unaligned(10); // slot - (stub + 6)
+        #[cfg(target_arch = "x86")]
+        stub.add(2).cast::<u32>().write_unaligned(slot as u32);
+
+        let resolved = detours_code_from_pointer(stub);
+        assert_ne!(resolved, stub, "the thunk must be followed");
+        assert_eq!(resolved, real);
+        let call: extern "system" fn(i32, i32) -> i32 = std::mem::transmute(resolved);
+        assert_eq!(call(2, 3), 12);
+
+        VirtualFree(stub.cast(), 0, MEM_RELEASE);
         assert!(detours_code_from_pointer(ptr::null()).is_null());
     }
 }
@@ -145,9 +186,16 @@ fn ffi_enumerate_modules_exposes_fields_and_frees() {
 fn ffi_get_entry_point_for_null_and_kernel32() {
     unsafe {
         // Null module => main executable entry point.
-        assert!(!detours_get_entry_point(ptr::null_mut()).is_null());
+        let exe = GetModuleHandleW(ptr::null());
+        assert_eq!(
+            detours_get_entry_point(ptr::null_mut()),
+            entry_point_from_headers(exe)
+        );
         // A real module also has an entry point.
-        assert!(!detours_get_entry_point(kernel32() as *mut _).is_null());
+        assert_eq!(
+            detours_get_entry_point(kernel32() as *mut _),
+            entry_point_from_headers(kernel32())
+        );
     }
 }
 
@@ -268,7 +316,11 @@ fn ffi_find_function_resolves_and_guards() {
     let module = CString::new("kernel32.dll").unwrap();
     let func = CString::new("GetProcAddress").unwrap();
     unsafe {
-        assert!(!detours_find_function(module.as_ptr(), func.as_ptr()).is_null());
+        let expected = GetProcAddress(kernel32(), func.as_ptr().cast()).expect("GetProcAddress");
+        assert_eq!(
+            detours_find_function(module.as_ptr(), func.as_ptr()),
+            expected as usize as *const u8
+        );
 
         // Null guards.
         assert!(detours_find_function(ptr::null(), func.as_ptr()).is_null());
@@ -297,11 +349,20 @@ fn ffi_find_function_by_ordinal_resolves_and_guards() {
             if detours_exports_name(handle, i).is_null() {
                 continue; // by-ordinal-only entries are fine too, but skip for stability
             }
+            if !detours_exports_forwarder(handle, i).is_null() {
+                continue; // a forwarder has no code of its own
+            }
             let ord = detours_exports_ordinal(handle, i);
             if ord == 0 || ord > u16::MAX as u32 {
                 continue;
             }
-            if !detours_find_function_by_ordinal(module.as_ptr(), ord as u16).is_null() {
+            let found = detours_find_function_by_ordinal(module.as_ptr(), ord as u16);
+            if !found.is_null() {
+                // An ordinal is passed to GetProcAddress in place of the name.
+                let expected = GetProcAddress(kernel32(), ord as usize as *const u8)
+                    .expect("GetProcAddress by ordinal");
+                assert_eq!(found, expected as usize as *const u8, "ordinal {ord}");
+                assert_eq!(found, detours_exports_address(handle, i));
                 resolved_any = true;
                 break;
             }
@@ -353,6 +414,17 @@ fn ffi_scan_range_finds_local_function_and_guards() {
     unsafe {
         let found = detours_scan_range(target, 256, sig.as_ptr());
         assert_eq!(found, target);
+
+        // A match that is not at the start of the range.
+        let mut haystack = [0x90u8; 128];
+        haystack[37..41].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let needle = CString::new("DE AD ? EF").unwrap();
+        assert_eq!(
+            detours_scan_range(haystack.as_ptr(), haystack.len(), needle.as_ptr()),
+            haystack.as_ptr().add(37)
+        );
+        // Not found when the range ends inside the match.
+        assert!(detours_scan_range(haystack.as_ptr(), 40, needle.as_ptr()).is_null());
 
         // Guards: null start, null pattern, invalid utf8, bad signature.
         assert!(detours_scan_range(ptr::null(), 256, sig.as_ptr()).is_null());
@@ -723,18 +795,29 @@ fn ffi_midhook_install_rejects_null_handler() {
 
 // --- delay / on-load ---------------------------------------------------------
 
+extern "system" fn muldiv_detour(_number: i32, _numerator: i32, _denominator: i32) -> i32 {
+    4242
+}
+
 #[test]
 fn ffi_delay_register_for_loaded_module_and_guards() {
     // kernel32 is already loaded, so the delay hook installs immediately and
-    // reports active. We target a rarely-called export to avoid side effects.
+    // reports active. Nothing but this test calls MulDiv.
     let module = CString::new("kernel32.dll").unwrap();
-    let func = CString::new("GetProcAddress").unwrap();
+    let func = CString::new("MulDiv").unwrap();
     unsafe {
-        let hook = detours_delay_register(module.as_ptr(), func.as_ptr(), scan_detour as *const u8);
+        let muldiv = GetProcAddress(kernel32(), func.as_ptr().cast()).expect("MulDiv");
+        let muldiv: extern "system" fn(i32, i32, i32) -> i32 = std::mem::transmute(muldiv);
+        assert_eq!(muldiv(6, 4, 3), 8);
+
+        let hook =
+            detours_delay_register(module.as_ptr(), func.as_ptr(), muldiv_detour as *const u8);
         // Registration against an already-loaded module should succeed.
         assert!(!hook.is_null());
         assert_eq!(detours_delay_is_active(hook), 1, "loaded module => active");
+        assert_eq!(muldiv(6, 4, 3), 4242);
         assert_eq!(detours_delay_unhook(hook), 1);
+        assert_eq!(muldiv(6, 4, 3), 8, "restored");
 
         // Guards.
         assert!(
@@ -794,9 +877,13 @@ fn ffi_handle_enable_helpers_guard_oob_and_null() {
 
         // Valid round-trip.
         assert_eq!(detours_handle_is_enabled(handle, 0), 1);
+        assert_eq!(scan_me(2, 3), 4242);
         assert_eq!(detours_handle_set_enabled(handle, 0, 0), 1);
         assert_eq!(detours_handle_is_enabled(handle, 0), 0);
+        assert_eq!(scan_me(2, 3), 12, "a disabled hook leaves the target alone");
         assert_eq!(detours_handle_set_enabled(handle, 0, 1), 1);
+        assert_eq!(detours_handle_is_enabled(handle, 0), 1);
+        assert_eq!(scan_me(2, 3), 4242);
 
         // Out-of-bounds index.
         assert_eq!(detours_handle_set_enabled(handle, 99, 1), 0);
@@ -807,6 +894,7 @@ fn ffi_handle_enable_helpers_guard_oob_and_null() {
         assert_eq!(detours_handle_is_enabled(ptr::null_mut(), 0), 0);
 
         detours_handle_unhook_and_free(handle);
+        assert_eq!(scan_me(2, 3), 12);
     }
 }
 
@@ -958,5 +1046,41 @@ fn ffi_scan_module_hooks() {
         );
         assert_eq!(detours_detected_hooks_get(handle, 0, out.as_mut_ptr()), 0);
         detours_detected_hooks_free(handle);
+    }
+
+    // Redirect an import of the test binary and scan again. Calling the
+    // function here makes the binary import it from kernel32.
+    extern "system" fn pid_detour() -> u32 {
+        4242
+    }
+    assert_ne!(unsafe { GetCurrentProcessId() }, 0);
+    let h_exe: HMODULE = unsafe { GetModuleHandleW(ptr::null()) };
+    let mut tx = neohook::DetourTransaction::begin();
+    tx.attach_iat(
+        h_exe,
+        "KERNEL32.dll",
+        "GetCurrentProcessId",
+        pid_detour as *const u8,
+    )
+    .expect("attach_iat");
+    let hooks = tx.commit().expect("commit");
+    let handle = unsafe { detours_scan_module_hooks(name.as_ptr()) };
+    drop(hooks);
+
+    assert!(!handle.is_null());
+    unsafe {
+        assert_eq!(detours_detected_hooks_len(handle), 1);
+        assert_eq!(detours_detected_hooks_get(handle, 0, ptr::null_mut()), 0);
+        assert_eq!(detours_detected_hooks_get(handle, 1, out.as_mut_ptr()), 0);
+        assert_eq!(detours_detected_hooks_get(handle, 0, out.as_mut_ptr()), 1);
+        detours_detected_hooks_free(handle);
+
+        let hook = out.assume_init();
+        assert_eq!(hook.kind, DETOURS_DETECTED_IMPORT_REDIRECT);
+        assert_eq!(hook.destination, pid_detour as *const u8);
+        let function = CStr::from_ptr(hook.function.as_ptr()).to_str().unwrap();
+        assert!(function.ends_with("!GetCurrentProcessId"), "{function}");
+        let module = CStr::from_ptr(hook.destination_module.as_ptr());
+        assert_eq!(module.to_bytes(), name.as_bytes());
     }
 }

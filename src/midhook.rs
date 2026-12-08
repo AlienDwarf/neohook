@@ -803,6 +803,14 @@ mod tests {
         // hard-coded REDIRECT_OFF and the slot it jumps through depend on it.
         assert_eq!(offset_of!(HookContext, redirect_rip), 392);
         assert_eq!(size_of::<HookContext>(), 392 + 8);
+
+        // The stub reads and writes the slot at the field's offset.
+        let bytes = build_stub(0x1000 as *const u8, 0x2000 as *const u8, 0x3000 as *mut u8).bytes;
+        let off = (offset_of!(HookContext, redirect_rip) as i32).to_le_bytes();
+        let load = [&[0x48, 0x8B, 0x85][..], &off[..]].concat(); // mov rax, [rbp + off]
+        let store = [&[0x48, 0x89, 0x85][..], &off[..]].concat(); // mov [rbp + off], rax
+        assert!(bytes.windows(7).any(|w| w == load), "redirect_rip load");
+        assert!(bytes.windows(7).any(|w| w == store), "redirect_rip store");
     }
 
     #[cfg(target_arch = "x86")]
@@ -820,6 +828,23 @@ mod tests {
         // matching 8-byte slot.
         assert_eq!(offset_of!(HookContext, redirect_eip), 168);
         assert_eq!(size_of::<HookContext>(), 176);
+
+        // The stub reads and writes the slot at the field's offset, and both
+        // copies of the context move all of it.
+        let bytes = build_stub(0x1000 as *const u8, 0x2000 as *const u8, 0x3000 as *mut u8).bytes;
+        let off = (offset_of!(HookContext, redirect_eip) as i32).to_le_bytes();
+        let load = [&[0x8B, 0x84, 0x24][..], &off[..]].concat(); // mov eax, [esp + off]
+        let store = [&[0x89, 0x84, 0x24][..], &off[..]].concat(); // mov [esp + off], eax
+        assert!(bytes.windows(7).any(|w| w == load), "redirect_eip load");
+        assert!(bytes.windows(7).any(|w| w == store), "redirect_eip store");
+        let dwords = (size_of::<HookContext>() / 4) as u8;
+        assert_eq!(
+            bytes
+                .windows(3)
+                .filter(|w| *w == [0x6A, dwords, 0x59]) // push dwords ; pop ecx
+                .count(),
+            2
+        );
     }
 
     #[cfg(target_arch = "x86")]

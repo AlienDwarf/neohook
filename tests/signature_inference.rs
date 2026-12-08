@@ -275,7 +275,7 @@ mod x86 {
 
     #[test]
     fn loading_the_control_word_returns_no_value() {
-        assert_ne!(kinds(sets_control_word as *const u8).1, Some(Double));
+        assert_eq!(kinds(sets_control_word as *const u8).1, None);
     }
 
     #[unsafe(naked)]

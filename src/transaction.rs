@@ -3335,3 +3335,133 @@ mod debug_log_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod thread_selection_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::thread::JoinHandle;
+
+    /// Threads that idle until the value is dropped.
+    struct Idle {
+        stop: Arc<AtomicBool>,
+        threads: Vec<JoinHandle<()>>,
+        ids: Vec<u32>,
+    }
+
+    impl Idle {
+        fn start(count: usize) -> Self {
+            let stop = Arc::new(AtomicBool::new(false));
+            let (id_tx, id_rx) = std::sync::mpsc::channel();
+            let threads = (0..count)
+                .map(|_| {
+                    let stop = Arc::clone(&stop);
+                    let id_tx = id_tx.clone();
+                    std::thread::spawn(move || {
+                        id_tx.send(unsafe { GetCurrentThreadId() }).unwrap();
+                        while !stop.load(Ordering::Acquire) {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                    })
+                })
+                .collect();
+            let ids = (0..count).map(|_| id_rx.recv().unwrap()).collect();
+            Self { stop, threads, ids }
+        }
+    }
+
+    impl Drop for Idle {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            for thread in self.threads.drain(..) {
+                thread.join().unwrap();
+            }
+        }
+    }
+
+    /// The thread ids a commit of `tx` would suspend.
+    fn opened(mut tx: TransactionCore) -> Vec<u32> {
+        tx.open_threads();
+        let ids = tx.thread_ids.clone();
+        tx.cleanup_threads();
+        ids
+    }
+
+    #[test]
+    fn all_opens_every_other_thread() {
+        let idle = Idle::start(2);
+        let ids = opened(TransactionCore::begin());
+
+        assert!(ids.contains(&idle.ids[0]) && ids.contains(&idle.ids[1]));
+        assert!(!ids.contains(&unsafe { GetCurrentThreadId() }));
+    }
+
+    #[test]
+    fn only_opens_just_the_named_threads() {
+        let idle = Idle::start(2);
+        let mut tx = TransactionCore::begin();
+        tx.threads(Threads::Only(vec![idle.ids[0]]));
+
+        assert_eq!(opened(tx), [idle.ids[0]]);
+    }
+
+    #[test]
+    fn only_skips_the_caller_duplicates_and_id_zero() {
+        let idle = Idle::start(1);
+        let current = unsafe { GetCurrentThreadId() };
+        let mut tx = TransactionCore::begin();
+        tx.threads(Threads::Only(vec![0, current, idle.ids[0], idle.ids[0]]));
+
+        assert_eq!(opened(tx), [idle.ids[0]]);
+    }
+
+    #[test]
+    fn none_opens_no_thread() {
+        let _idle = Idle::start(1);
+        let mut tx = TransactionCore::begin();
+        tx.threads(Threads::None);
+
+        assert!(opened(tx).is_empty());
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn update_thread_narrows_the_default_to_that_thread() {
+        let idle = Idle::start(2);
+        let mut tx = TransactionCore::begin();
+        tx.update_thread(idle.ids[1]).unwrap();
+
+        assert_eq!(opened(tx), [idle.ids[1]]);
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn update_thread_after_update_all_threads_keeps_all() {
+        let idle = Idle::start(2);
+        let mut tx = TransactionCore::begin();
+        tx.update_all_threads();
+        tx.update_thread(idle.ids[0]).unwrap();
+        let ids = opened(tx);
+
+        assert!(ids.contains(&idle.ids[0]) && ids.contains(&idle.ids[1]));
+    }
+
+    #[test]
+    fn c_switch_selects_all_or_none() {
+        use crate::api::{
+            detours_transaction_abort, detours_transaction_begin,
+            detours_transaction_suspend_threads,
+        };
+
+        let tx = detours_transaction_begin();
+        let selection = || unsafe { (*tx).inner.as_ref().unwrap().selection.clone() };
+        unsafe {
+            assert_eq!(detours_transaction_suspend_threads(tx, 0), 1);
+            assert_eq!(selection(), Threads::None);
+            assert_eq!(detours_transaction_suspend_threads(tx, 1), 1);
+            assert_eq!(selection(), Threads::All);
+            assert_eq!(detours_transaction_abort(tx), 1);
+        }
+    }
+}

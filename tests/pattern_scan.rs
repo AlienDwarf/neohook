@@ -79,6 +79,19 @@ fn scan_range_round_trips_a_local_function() {
 }
 
 #[test]
+fn scan_range_finds_a_match_inside_the_range() {
+    let mut haystack = [0x90u8; 128];
+    haystack[37..41].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    let pat = Pattern::parse("DE AD ? EF").unwrap();
+
+    let found = unsafe { scan_range(haystack.as_ptr(), haystack.len(), &pat) };
+    assert_eq!(found, Some(unsafe { haystack.as_ptr().add(37) }));
+
+    // The range ends one byte short of the match.
+    assert_eq!(unsafe { scan_range(haystack.as_ptr(), 40, &pat) }, None);
+}
+
+#[test]
 fn scan_module_resolves_a_local_function() {
     let target = add_numbers as *const u8;
     let pat = signature_from(target, 20);

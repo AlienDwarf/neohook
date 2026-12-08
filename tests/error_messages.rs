@@ -28,27 +28,63 @@ fn hook_kind_display_covers_every_variant() {
 
 #[test]
 fn detour_error_display_covers_every_variant() {
-    let cases: Vec<DetourError> = vec![
-        DetourError::NotStarted,
-        DetourError::AllocationFailed,
-        DetourError::RelocationFailed,
-        DetourError::InvalidParameter,
-        DetourError::Pattern(PatternError::Empty),
-        DetourError::PatternNotFound,
-        DetourError::Iat(IatHookError::TargetNotFound),
-        DetourError::Eat(EatHookError::TargetIsForwarder),
-        DetourError::Vtable(VTableHookError::InvalidParameter),
-        DetourError::CommitFailed {
-            index: 0,
-            kind: HookKind::Inline,
-            source: Box::new(DetourError::AllocationFailed),
-        },
+    let cases = [
+        (
+            DetourError::NotStarted,
+            "Transaction not started or already finished",
+        ),
+        (
+            DetourError::AllocationFailed,
+            "Failed to allocate memory for trampoline",
+        ),
+        (
+            DetourError::RelocationFailed,
+            "Failed to relocate instructions to trampoline",
+        ),
+        (
+            DetourError::InvalidParameter,
+            "One or more parameters were invalid",
+        ),
+        (
+            DetourError::Pattern(PatternError::Empty),
+            "Signature parse error: signature is empty",
+        ),
+        (
+            DetourError::PatternNotFound,
+            "Signature did not match in the target module",
+        ),
+        (
+            DetourError::Iat(IatHookError::TargetNotFound),
+            "IAT hook error: target import not found",
+        ),
+        (
+            DetourError::Eat(EatHookError::TargetIsForwarder),
+            "EAT hook error: target export is a forwarder, not code",
+        ),
+        (
+            DetourError::Vtable(VTableHookError::InvalidParameter),
+            "VTable hook error: invalid VTable hook parameters",
+        ),
+        (
+            DetourError::CommitFailed {
+                index: 2,
+                kind: HookKind::Inline,
+                source: Box::new(DetourError::AllocationFailed),
+            },
+            "commit failed at inline hook #2 (rolled back): \
+             Failed to allocate memory for trampoline",
+        ),
+        (
+            DetourError::ThreadContextUnavailable { thread_id: 4711 },
+            "Could not read the context of thread 4711",
+        ),
+        (
+            DetourError::ThreadsNotFrozen,
+            "Threads kept starting while the process was suspended",
+        ),
     ];
-    for err in &cases {
-        assert!(
-            !err.to_string().is_empty(),
-            "every arm must format: {err:?}"
-        );
+    for (err, text) in &cases {
+        assert_eq!(err.to_string(), *text, "{err:?}");
     }
 
     // Error::source is Some only for CommitFailed.
@@ -59,7 +95,8 @@ fn detour_error_display_covers_every_variant() {
         kind: HookKind::Eat,
         source: Box::new(DetourError::InvalidParameter),
     };
-    assert!(nested.source().is_some());
+    let source = nested.source().expect("CommitFailed has a source");
+    assert_eq!(source.to_string(), "One or more parameters were invalid");
 }
 
 #[test]
@@ -79,91 +116,194 @@ fn detour_error_from_conversions() {
 
 #[test]
 fn iat_hook_error_display() {
-    for err in [
-        IatHookError::InvalidParameter,
-        IatHookError::InvalidPeImage,
-        IatHookError::ImportTableUnavailable,
-        IatHookError::NameResolutionUnavailable,
-        IatHookError::TargetNotFound,
-        IatHookError::ProtectFailed(io_err()),
-    ] {
-        assert!(!err.to_string().is_empty());
+    let cases = [
+        (
+            IatHookError::InvalidParameter,
+            "invalid IAT hook parameters".to_string(),
+        ),
+        (IatHookError::InvalidPeImage, "invalid PE image".to_string()),
+        (
+            IatHookError::ImportTableUnavailable,
+            "import table unavailable".to_string(),
+        ),
+        (
+            IatHookError::NameResolutionUnavailable,
+            "name resolution unavailable".to_string(),
+        ),
+        (
+            IatHookError::TargetNotFound,
+            "target import not found".to_string(),
+        ),
+        (
+            IatHookError::ProtectFailed(io_err()),
+            format!("failed to change page protection: {}", io_err()),
+        ),
+    ];
+    for (err, text) in &cases {
+        assert_eq!(err.to_string(), *text, "{err:?}");
     }
 }
 
 #[test]
 fn eat_hook_error_display() {
-    for err in [
-        EatHookError::InvalidParameter,
-        EatHookError::InvalidPeImage,
-        EatHookError::ExportTableUnavailable,
-        EatHookError::TargetNotFound,
-        EatHookError::TargetIsForwarder,
-        EatHookError::DetourUnreachable,
-        EatHookError::AllocationFailed,
-        EatHookError::ProtectFailed(io_err()),
-    ] {
-        assert!(!err.to_string().is_empty());
+    let cases = [
+        (
+            EatHookError::InvalidParameter,
+            "invalid EAT hook parameters".to_string(),
+        ),
+        (EatHookError::InvalidPeImage, "invalid PE image".to_string()),
+        (
+            EatHookError::ExportTableUnavailable,
+            "export table unavailable".to_string(),
+        ),
+        (
+            EatHookError::TargetNotFound,
+            "target export not found".to_string(),
+        ),
+        (
+            EatHookError::TargetIsForwarder,
+            "target export is a forwarder, not code".to_string(),
+        ),
+        (
+            EatHookError::DetourUnreachable,
+            "detour is unreachable as a 32-bit export RVA".to_string(),
+        ),
+        (
+            EatHookError::AllocationFailed,
+            "failed to allocate jump stub for detour".to_string(),
+        ),
+        (
+            EatHookError::ProtectFailed(io_err()),
+            format!("failed to change page protection: {}", io_err()),
+        ),
+    ];
+    for (err, text) in &cases {
+        assert_eq!(err.to_string(), *text, "{err:?}");
     }
 }
 
 #[test]
 fn veh_hook_error_display() {
-    for err in [
-        VehHookError::InvalidParameter,
-        VehHookError::NoFreeSlot,
-        VehHookError::AlreadyHooked,
-        VehHookError::HandlerRegistrationFailed,
-        VehHookError::GatewayBuildFailed,
-    ] {
-        assert!(!err.to_string().is_empty());
+    let cases = [
+        (
+            VehHookError::InvalidParameter,
+            "invalid VEH hook parameters",
+        ),
+        (
+            VehHookError::NoFreeSlot,
+            "all four hardware breakpoint slots are in use",
+        ),
+        (
+            VehHookError::AlreadyHooked,
+            "target address is already VEH-hooked",
+        ),
+        (
+            VehHookError::HandlerRegistrationFailed,
+            "failed to register the vectored exception handler",
+        ),
+        (
+            VehHookError::GatewayBuildFailed,
+            "failed to build the call-original gateway for the target",
+        ),
+    ];
+    for (err, text) in &cases {
+        assert_eq!(err.to_string(), *text, "{err:?}");
     }
 }
 
 #[test]
 fn int3_hook_error_display() {
-    for err in [
-        Int3HookError::InvalidParameter,
-        Int3HookError::NoFreeSlot,
-        Int3HookError::AlreadyHooked,
-        Int3HookError::HandlerRegistrationFailed,
-        Int3HookError::PatchFailed,
-        Int3HookError::GatewayBuildFailed,
-    ] {
-        assert!(!err.to_string().is_empty());
+    let cases = [
+        (
+            Int3HookError::InvalidParameter,
+            "invalid INT3 hook parameters",
+        ),
+        (
+            Int3HookError::NoFreeSlot,
+            "all 256 INT3 hook slots are in use",
+        ),
+        (
+            Int3HookError::AlreadyHooked,
+            "target address is already hooked",
+        ),
+        (
+            Int3HookError::HandlerRegistrationFailed,
+            "failed to register the vectored exception handler",
+        ),
+        (
+            Int3HookError::PatchFailed,
+            "failed to write the INT3 byte into the target",
+        ),
+        (
+            Int3HookError::GatewayBuildFailed,
+            "failed to build the call-original gateway for the target",
+        ),
+    ];
+    for (err, text) in &cases {
+        assert_eq!(err.to_string(), *text, "{err:?}");
     }
 }
 
 #[test]
 fn vtable_hook_error_display() {
-    for err in [
-        VTableHookError::InvalidParameter,
-        VTableHookError::AllocationFailed,
-        VTableHookError::ProtectFailed(io_err()),
-    ] {
-        assert!(!err.to_string().is_empty());
+    let cases = [
+        (
+            VTableHookError::InvalidParameter,
+            "invalid VTable hook parameters".to_string(),
+        ),
+        (
+            VTableHookError::AllocationFailed,
+            "failed to allocate memory for cloned VTable".to_string(),
+        ),
+        (
+            VTableHookError::ProtectFailed(io_err()),
+            format!("failed to change page protection: {}", io_err()),
+        ),
+    ];
+    for (err, text) in &cases {
+        assert_eq!(err.to_string(), *text, "{err:?}");
     }
 }
 
 #[test]
 fn delay_hook_error_display() {
-    for err in [
-        DelayHookError::InvalidParameter,
-        DelayHookError::LdrHookFailed,
-        DelayHookError::InstallFailed(Int3HookError::NoFreeSlot),
-    ] {
-        assert!(!err.to_string().is_empty());
+    let cases = [
+        (
+            DelayHookError::InvalidParameter,
+            "invalid delay-hook parameters",
+        ),
+        (
+            DelayHookError::LdrHookFailed,
+            "failed to hook ntdll!LdrLoadDll",
+        ),
+        (
+            DelayHookError::InstallFailed(Int3HookError::AlreadyHooked),
+            "failed to hook the loaded export: target address is already hooked",
+        ),
+    ];
+    for (err, text) in &cases {
+        assert_eq!(err.to_string(), *text, "{err:?}");
     }
 }
 
 #[test]
 fn pattern_error_display_covers_every_variant() {
-    for err in [
-        PatternError::Empty,
-        PatternError::InvalidToken("ZZ".to_string()),
-        PatternError::InvalidMaskChar('q'),
-        PatternError::MaskLengthMismatch { bytes: 3, mask: 2 },
-    ] {
-        assert!(!err.to_string().is_empty());
+    let cases = [
+        (PatternError::Empty, "signature is empty"),
+        (
+            PatternError::InvalidToken("ZZ".to_string()),
+            "invalid signature token 'ZZ' (expected a hex byte or '?')",
+        ),
+        (
+            PatternError::InvalidMaskChar('q'),
+            "invalid mask character 'q' (expected 'x' or '?')",
+        ),
+        (
+            PatternError::MaskLengthMismatch { bytes: 3, mask: 2 },
+            "mask length (2) does not match pattern length (3)",
+        ),
+    ];
+    for (err, text) in &cases {
+        assert_eq!(err.to_string(), *text, "{err:?}");
     }
 }

@@ -48,6 +48,8 @@ extern "system" fn instance_detour() -> i32 {
 #[test]
 fn ffi_transaction_happy_path_and_null_guards() {
     unsafe {
+        assert_eq!(target_func(1), 2);
+
         let tx = detours_transaction_begin();
         assert!(!tx.is_null());
 
@@ -59,11 +61,15 @@ fn ffi_transaction_happy_path_and_null_guards() {
         assert!(!handle.is_null());
 
         assert_eq!(detours_handle_len(handle), 1);
+        assert_eq!(target_func(1), 101);
 
         let original = detours_handle_get_original_ptr(handle, 0);
-        assert!(!original.is_null());
+        assert_eq!(original, tramp.cast_const());
+        let original: fn(i32) -> i32 = std::mem::transmute(original);
+        assert_eq!(original(1), 2);
 
         assert_eq!(detours_handle_unhook_and_free(handle), 1);
+        assert_eq!(target_func(1), 2);
 
         assert!(
             detours_transaction_attach(ptr::null_mut(), ptr::null_mut(), ptr::null()).is_null()
@@ -88,22 +94,47 @@ fn ffi_get_original_ptr_returns_null_for_out_of_bounds_index() {
         assert_eq!(detours_handle_unhook_and_free(handle), 1);
     }
 }
+#[inline(never)]
+fn current_thread_target(a: i32) -> i32 {
+    black_box(a) + black_box(2)
+}
+
+#[inline(never)]
+fn unknown_thread_target(a: i32) -> i32 {
+    black_box(a) + black_box(3)
+}
+
 #[test]
 #[allow(deprecated)]
 fn transaction_update_thread_accepts_current_thread() {
     let mut tx = DetourTransaction::begin();
+    tx.update_thread(unsafe { GetCurrentThreadId() })
+        .expect("update_thread failed");
+    tx.attach(current_thread_target as *mut u8, detour_func as *const u8)
+        .expect("attach failed");
 
-    let result = tx.update_thread(unsafe { GetCurrentThreadId() });
-    assert!(result.is_ok());
+    // The commit must leave its own thread running even though it was named.
+    let hooks = tx.commit().expect("commit failed");
+    assert_eq!(current_thread_target(1), 101);
+    drop(hooks);
+    assert_eq!(current_thread_target(1), 3);
 }
 
 #[test]
 #[allow(deprecated)]
 fn transaction_update_thread_ignores_invalid_thread_id() {
     let mut tx = DetourTransaction::begin();
+    tx.update_thread(unsafe { GetCurrentThreadId() } + 99999)
+        .expect("update_thread failed");
+    tx.attach(unknown_thread_target as *mut u8, detour_func as *const u8)
+        .expect("attach failed");
 
-    let result = tx.update_thread(unsafe { GetCurrentThreadId() } + 99999);
-    assert!(result.is_ok());
+    let hooks = tx
+        .commit()
+        .expect("a thread id that cannot be opened must not fail the commit");
+    assert_eq!(unknown_thread_target(1), 101);
+    drop(hooks);
+    assert_eq!(unknown_thread_target(1), 4);
 }
 
 #[test]
