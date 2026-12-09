@@ -554,7 +554,8 @@ mod tests {
         let mut stack_value = 0u32;
         let fake = (&mut stack_value as *mut u32).cast::<core::ffi::c_void>()
             as windows_sys::Win32::Foundation::HMODULE;
-        assert!(unsafe { EatHook::find_export_address(fake, "GetProcAddress") }.is_err());
+        let err = unsafe { EatHook::find_export_address(fake, "GetProcAddress") };
+        assert!(matches!(err, Err(EatHookError::InvalidPeImage)), "{err:?}");
     }
 
     extern "system" fn dummy() {}

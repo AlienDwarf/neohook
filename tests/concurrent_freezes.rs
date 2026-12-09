@@ -12,12 +12,13 @@
 //! The scenario runs in a child process so a hang is reported as a test
 //! failure instead of stalling the test runner.
 
+mod common;
+
 use neohook::{DetourTransaction, Int3Hook, VehHook};
 use std::hint::black_box;
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const CHILD_ENV: &str = "NEOHOOK_CONCURRENT_FREEZES_CHILD";
 const TEST_NAME: &str = "concurrent_freezing_passes_do_not_suspend_each_other";
@@ -113,26 +114,11 @@ fn concurrent_freezing_passes_do_not_suspend_each_other() {
         return;
     }
 
-    let exe = std::env::current_exe().expect("current_exe");
-    let mut child = Command::new(exe)
-        .args([TEST_NAME, "--exact", "--test-threads=1"])
-        .env(CHILD_ENV, "1")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn child test process");
-
-    let start = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().expect("wait for child") {
-            assert!(status.success(), "child scenario failed: {status}");
-            return;
-        }
-        if start.elapsed() > TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("child hung: two passes suspended each other");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    common::run_test_in_child(
+        TEST_NAME,
+        CHILD_ENV,
+        "1",
+        TIMEOUT,
+        "two passes suspended each other",
+    );
 }

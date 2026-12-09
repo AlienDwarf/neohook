@@ -448,6 +448,233 @@ impl Disassembler {
     }
 }
 
+/// Re-decodes a relocation and compares it with the source it was made from.
+/// Shared by the unit tests here and the export sweep.
+#[cfg(test)]
+pub(crate) mod reloc_check {
+    use super::{Disassembler, RelocationMapping};
+    use iced_x86::{Code, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind};
+
+    /// Resolves the absolute address an instruction points at, **independent of
+    /// the encoding form** the relocator chose. iced may re-encode a direct
+    /// `jmp rel32` whose target is far from the trampoline as an indirect
+    /// `jmp qword [rip+disp]` with the 64-bit target in a literal pool inside
+    /// the block - both are correct, so the check must follow either.
+    ///
+    /// `buf`/`base` are the bytes and base address the instruction was decoded
+    /// from (so a literal-pool slot can be read back).
+    pub(crate) fn effective_target(instr: &Instruction, buf: &[u8], base: u64) -> u64 {
+        let is_branch = matches!(
+            instr.flow_control(),
+            FlowControl::Call
+                | FlowControl::UnconditionalBranch
+                | FlowControl::ConditionalBranch
+                | FlowControl::IndirectBranch
+                | FlowControl::IndirectCall
+        );
+        if is_branch {
+            if instr.is_ip_rel_memory_operand() {
+                // call/jmp qword [rip+disp]: target is stored in the literal slot.
+                let slot = instr.memory_displacement64();
+                let off = (slot - base) as usize;
+                u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+            } else {
+                instr.near_branch_target()
+            }
+        } else {
+            // RIP-relative data load (lea/mov [rip+disp]): displacement is the target.
+            instr.memory_displacement64()
+        }
+    }
+
+    fn has_near_branch(instr: &Instruction) -> bool {
+        matches!(
+            instr.op0_kind(),
+            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+        )
+    }
+
+    /// Decodes all of `bytes`, which must hold whole instructions only.
+    fn decode_all(bytes: &[u8], ip: u64) -> Result<Vec<Instruction>, String> {
+        let mut decoder =
+            Decoder::with_ip(Disassembler::bitness(), bytes, ip, DecoderOptions::NONE);
+        let mut out = Vec::new();
+        while decoder.can_decode() {
+            let instr = decoder.decode();
+            if instr.is_invalid() {
+                return Err(format!("undecodable bytes at {:#x}", instr.ip()));
+            }
+            out.push(instr);
+        }
+        Ok(out)
+    }
+
+    /// Checks the `written_len` bytes at `tramp` against the `stolen_len`
+    /// source bytes at `src` they were relocated from:
+    ///
+    /// - every relative branch or call, and every RIP-relative memory operand,
+    ///   still leads to the same absolute address. An address that is the
+    ///   start of a stolen instruction leads to the relocated copy of that
+    ///   instruction instead;
+    /// - a call into the stolen range became `push <original return address>;
+    ///   jmp <target>`;
+    /// - every other instruction decodes to the same instruction;
+    /// - the appended jump leads to `src + stolen_len`.
+    ///
+    /// # Safety
+    /// `src` must be readable for `stolen_len` bytes and `tramp` for
+    /// `map.written_len` bytes.
+    pub(crate) unsafe fn verify(
+        src: *const u8,
+        stolen_len: usize,
+        tramp: *const u8,
+        map: &RelocationMapping,
+    ) -> Result<(), String> {
+        // Addresses are compared modulo the address size.
+        let mask = if Disassembler::bitness() == 64 {
+            u64::MAX
+        } else {
+            u64::from(u32::MAX)
+        };
+        let src_ip = src as u64;
+        let out_ip = tramp as u64;
+        let end = src_ip + stolen_len as u64;
+        let src_bytes = unsafe { std::slice::from_raw_parts(src, stolen_len) };
+        let out = unsafe { std::slice::from_raw_parts(tramp, map.written_len) };
+
+        let source = decode_all(src_bytes, src_ip)?;
+        let old: Vec<u32> = source.iter().map(|i| (i.ip() - src_ip) as u32).collect();
+        if map.old_instruction_offsets != old {
+            return Err(format!(
+                "old offsets {:?}, the source decodes to {old:?}",
+                map.old_instruction_offsets
+            ));
+        }
+        if map.new_instruction_offsets.len() != source.len() {
+            return Err("offset vectors differ in length".to_string());
+        }
+
+        // The appended jump.
+        let jmp_back = map.jmp_back_offset as usize;
+        if jmp_back >= map.written_len {
+            return Err(format!("jump back at {jmp_back}, past the output"));
+        }
+        let mut decoder = Decoder::with_ip(
+            Disassembler::bitness(),
+            &out[jmp_back..],
+            out_ip + jmp_back as u64,
+            DecoderOptions::NONE,
+        );
+        let jump = decoder.decode();
+        if jump.mnemonic() != Mnemonic::Jmp {
+            return Err(format!("no jump back at {jmp_back}: {:?}", jump.code()));
+        }
+        let back = effective_target(&jump, out, out_ip);
+        if back & mask != end & mask {
+            return Err(format!("jump back leads to {back:#x}, not {end:#x}"));
+        }
+
+        // Where a source address is found after the relocation.
+        let relocated = |addr: u64| match source.iter().position(|i| i.ip() == addr) {
+            Some(i) => out_ip + u64::from(map.new_instruction_offsets[i]),
+            None => addr,
+        };
+
+        for (i, instr) in source.iter().enumerate() {
+            let start = map.new_instruction_offsets[i] as usize;
+            let stop = match map.new_instruction_offsets.get(i + 1) {
+                Some(&next) => next as usize,
+                None => jmp_back,
+            };
+            if start >= stop || stop > jmp_back {
+                return Err(format!("instruction {i} relocated to {start}..{stop}"));
+            }
+            let copy = decode_all(&out[start..stop], out_ip + start as u64)?;
+            let at = old[i];
+
+            // The get-PC emulation: push the original return address, jump.
+            let call_into_range = matches!(instr.code(), Code::Call_rel32_32 | Code::Call_rel32_64)
+                && (src_ip..=end).contains(&instr.near_branch_target());
+            if call_into_range {
+                let Some((jump, pushes)) = copy.split_last() else {
+                    return Err(format!("call at +{at} relocated to nothing"));
+                };
+                let pushed = match pushes {
+                    [push] if push.code() == Code::Pushd_imm32 => u64::from(push.immediate32()),
+                    [push, high]
+                        if push.code() == Code::Pushq_imm32
+                            && high.code() == Code::Mov_rm32_imm32
+                            && high.memory_base() == iced_x86::Register::RSP
+                            && high.memory_index() == iced_x86::Register::None
+                            && high.memory_displacement64() == 4 =>
+                    {
+                        u64::from(high.immediate32()) << 32 | u64::from(push.immediate32())
+                    }
+                    _ => return Err(format!("call at +{at}: unexpected sequence {copy:?}")),
+                };
+                if pushed != instr.next_ip() {
+                    return Err(format!(
+                        "call at +{at} pushes {pushed:#x}, not its return address {:#x}",
+                        instr.next_ip()
+                    ));
+                }
+                let want = relocated(instr.near_branch_target());
+                let got = effective_target(jump, out, out_ip);
+                if jump.mnemonic() != Mnemonic::Jmp || got & mask != want & mask {
+                    return Err(format!(
+                        "call at +{at} continues at {got:#x}, not {want:#x}"
+                    ));
+                }
+                continue;
+            }
+
+            let [copy] = copy[..] else {
+                return Err(format!(
+                    "instruction at +{at} became {} instructions",
+                    copy.len()
+                ));
+            };
+
+            if has_near_branch(instr) {
+                let want = relocated(instr.near_branch_target());
+                let got = effective_target(&copy, out, out_ip);
+                // The mnemonic carries the condition; rel8 and rel32 forms of
+                // one branch share it.
+                if copy.mnemonic() != instr.mnemonic() || got & mask != want & mask {
+                    return Err(format!(
+                        "{:?} at +{at} to {want:#x} became {:?} to {got:#x}",
+                        instr.code(),
+                        copy.code()
+                    ));
+                }
+            } else if instr.is_ip_rel_memory_operand() {
+                let want = relocated(instr.ip_rel_memory_address());
+                let got = copy.ip_rel_memory_address();
+                // Apart from the address the operand must be unchanged.
+                let mut a = *instr;
+                let mut b = copy;
+                a.set_memory_displacement64(0);
+                b.set_memory_displacement64(0);
+                b.set_memory_base(a.memory_base());
+                if !copy.is_ip_rel_memory_operand() || got != want || a != b {
+                    return Err(format!(
+                        "{:?} at +{at} reading {want:#x} became {:?} reading {got:#x}",
+                        instr.code(),
+                        copy.code()
+                    ));
+                }
+            } else if copy != *instr {
+                return Err(format!(
+                    "{:?} at +{at} became {:?}",
+                    instr.code(),
+                    copy.code()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::disasm::Disassembler;
@@ -819,6 +1046,12 @@ mod tests {
                         "new offset {off} out of bounds for input {input:02X?}"
                     );
                 }
+                // Every branch target and RIP-relative operand must survive.
+                if let Err(err) =
+                    unsafe { super::reloc_check::verify(src.as_ptr(), src.len(), tramp, &mapping) }
+                {
+                    panic!("relocation changed the code for input {input:02X?}: {err}");
+                }
                 RelocOutcome::Ok {
                     written_len: mapping.written_len,
                 }
@@ -892,53 +1125,18 @@ mod tests {
         }
     }
 
-    /// Resolves the absolute address an instruction points at, **independent of
-    /// the encoding form** the relocator chose. iced may re-encode a direct
-    /// `call rel32` / `jmp rel32` whose target is far from the trampoline as an
-    /// indirect `call/jmp qword [rip+disp]` with the 64-bit target in a literal
-    /// pool inside the block - both are correct, so the check must follow either.
-    ///
-    /// `buf`/`base` are the bytes and base address the instruction was decoded
-    /// from (so a literal-pool slot can be read back).
-    fn effective_target(instr: &iced_x86::Instruction, buf: &[u8], base: u64) -> u64 {
-        use iced_x86::FlowControl;
-        let is_branch = matches!(
-            instr.flow_control(),
-            FlowControl::Call
-                | FlowControl::UnconditionalBranch
-                | FlowControl::ConditionalBranch
-                | FlowControl::IndirectBranch
-                | FlowControl::IndirectCall
-        );
-        if is_branch {
-            if instr.is_ip_rel_memory_operand() {
-                // call/jmp qword [rip+disp]: target is stored in the literal slot.
-                let slot = instr.memory_displacement64();
-                let off = (slot - base) as usize;
-                u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
-            } else {
-                instr.near_branch_target()
-            }
-        } else {
-            // RIP-relative data load (lea/mov [rip+disp]): displacement is the target.
-            instr.memory_displacement64()
-        }
-    }
-
     /// Differential check: relocating a relative branch / RIP-relative load must
     /// preserve the absolute address it points at, whatever encoding form the
     /// relocator emits.
     #[test]
     fn relocate_preserves_absolute_targets() {
+        use super::reloc_check::effective_target;
         use iced_x86::{Decoder, DecoderOptions};
         let bitness = Disassembler::bitness();
 
-        // Unconditional branches and calls relocate to a single instruction
-        // (direct rel, or indirect `[rip+literal]` when out of range), so their
-        // absolute target is resolvable from one decode. Conditional branches can
-        // expand to an invert+indirect *pair* whose target lives in the second
-        // instruction; those are covered by the no-crash / valid-re-decode
-        // invariants in the fuzzer rather than this single-instruction check.
+        // Unconditional branches, calls and RIP-relative loads. Conditional and
+        // short-only branches have their own tests below, and every corpus
+        // entry goes through `reloc_check::verify`.
         let mut cases: Vec<Vec<u8>> = vec![
             vec![0xE8, 0x10, 0x00, 0x00, 0x00], // call rel32 ($+0x15)
             vec![0xE9, 0x40, 0x00, 0x00, 0x00], // jmp rel32
@@ -1042,7 +1240,10 @@ mod tests {
         let code = [0xE8u8, 0x01, 0x00, 0x00, 0x00, 0xB8, 0x11, 0x22, 0x33, 0x44];
         let mut tramp = [0u8; 64];
         let res = unsafe { Disassembler::relocate(code.as_ptr(), tramp.as_mut_ptr(), code.len()) };
-        assert!(res.is_err(), "got {res:?}");
+        assert_eq!(
+            res.unwrap_err(),
+            "Relocation failed: call into the middle of a relocated instruction"
+        );
     }
 
     /// Regression (found by the relocator fuzzer): `jrcxz`/`jcxz`/`loop*` have no
@@ -1060,7 +1261,230 @@ mod tests {
         let tramp = unsafe { arena.as_mut_ptr().add(4096) };
 
         let res = unsafe { Disassembler::relocate(src, tramp, 2) };
-        assert!(res.is_err(), "got {res:?}");
+        assert_eq!(
+            res.unwrap_err(),
+            "Relocation failed: an instruction could not be re-encoded \
+             (short-only branch out of range)"
+        );
+    }
+
+    /// Relocates the first `stolen` bytes of `code` to a trampoline `distance`
+    /// bytes above them, both inside one buffer, and returns the mapping and
+    /// the bytes written. With the distance fixed, every displacement in the
+    /// output is known in advance.
+    fn relocate_at_distance(
+        code: &[u8],
+        stolen: usize,
+        distance: usize,
+    ) -> Result<(super::RelocationMapping, Vec<u8>), String> {
+        const LEAD: usize = 0x100; // room for backward targets
+        let mut arena = vec![0x90u8; LEAD + distance + 0x200];
+        arena[LEAD..LEAD + code.len()].copy_from_slice(code);
+        let src = unsafe { arena.as_ptr().add(LEAD) };
+        let tramp = unsafe { arena.as_mut_ptr().add(LEAD + distance) };
+        let map = unsafe { Disassembler::relocate(src, tramp, stolen) }?;
+        unsafe { super::reloc_check::verify(src, stolen, tramp, &map) }?;
+        let written = arena[LEAD + distance..LEAD + distance + map.written_len].to_vec();
+        Ok((map, written))
+    }
+
+    /// The near-branch target of the instruction at `bytes[at..]`, as an
+    /// offset from the source, for code relocated `distance` bytes up.
+    fn target_from_source(bytes: &[u8], at: usize, distance: usize) -> i64 {
+        use iced_x86::{Decoder, DecoderOptions};
+        // Any base works: only the difference is used.
+        const SRC: u64 = 0x10_0000;
+        let ip = SRC + (distance + at) as u64;
+        let mut decoder = Decoder::with_ip(
+            Disassembler::bitness(),
+            &bytes[at..],
+            ip,
+            DecoderOptions::NONE,
+        );
+        decoder.decode().near_branch_target() as i64 - SRC as i64
+    }
+
+    /// A `jcc rel8` leaving the stolen bytes cannot reach its target from the
+    /// trampoline and becomes the `rel32` form of the same condition.
+    #[test]
+    fn relocated_short_jcc_out_of_the_stolen_range_keeps_its_target() {
+        // je $+0x12 ; nop ; nop ; nop, moved 0x1000 up.
+        let (map, out) = relocate_at_distance(&[0x74, 0x10, 0x90, 0x90, 0x90], 5, 0x1000)
+            .expect("je rel8 should relocate");
+        // je rel32: 0x12 - (0x1000 + 6) = -0xFF4. Jump back from +9 to +5:
+        // 5 - (0x1000 + 9 + 5) = -0x1009.
+        assert_eq!(
+            out,
+            [
+                0x0F, 0x84, 0x0C, 0xF0, 0xFF, 0xFF, 0x90, 0x90, 0x90, 0xE9, 0xF7, 0xEF, 0xFF, 0xFF
+            ]
+        );
+        assert_eq!(target_from_source(&out, 0, 0x1000), 0x12);
+        assert_eq!(map.new_instruction_offsets, vec![0, 6, 7, 8]);
+        assert_eq!(map.jmp_back_offset, 9);
+
+        // jne $-0xE (backward): -0xE - (0x1000 + 6) = -0x1014.
+        let (_, out) = relocate_at_distance(&[0x75, 0xF0, 0x90, 0x90, 0x90], 5, 0x1000)
+            .expect("jne rel8 should relocate");
+        assert_eq!(
+            out,
+            [
+                0x0F, 0x85, 0xEC, 0xEF, 0xFF, 0xFF, 0x90, 0x90, 0x90, 0xE9, 0xF7, 0xEF, 0xFF, 0xFF
+            ]
+        );
+        assert_eq!(target_from_source(&out, 0, 0x1000), -0xE);
+    }
+
+    #[test]
+    fn relocated_near_jcc_keeps_its_target() {
+        // je $+0x206: 0x206 - (0x1000 + 6) = -0xE00. Jump back from +6 to +6:
+        // 6 - (0x1000 + 6 + 5) = -0x1005.
+        let (map, out) = relocate_at_distance(&[0x0F, 0x84, 0x00, 0x02, 0x00, 0x00], 6, 0x1000)
+            .expect("je rel32 should relocate");
+        assert_eq!(
+            out,
+            [
+                0x0F, 0x84, 0x00, 0xF2, 0xFF, 0xFF, 0xE9, 0xFB, 0xEF, 0xFF, 0xFF
+            ]
+        );
+        assert_eq!(target_from_source(&out, 0, 0x1000), 0x206);
+        assert_eq!(map.jmp_back_offset, 6);
+
+        // je $+0x1020, 0x20 past the trampoline: the short form reaches it,
+        // 0x20 - 2 = 0x1E. Jump back from +2 to +6: 6 - (0x1000 + 2 + 5).
+        let (map, out) = relocate_at_distance(&[0x0F, 0x84, 0x1A, 0x10, 0x00, 0x00], 6, 0x1000)
+            .expect("je rel32 should relocate");
+        assert_eq!(out, [0x74, 0x1E, 0xE9, 0xFF, 0xEF, 0xFF, 0xFF]);
+        assert_eq!(target_from_source(&out, 0, 0x1000), 0x1020);
+        assert_eq!(map.jmp_back_offset, 2);
+    }
+
+    /// A branch to a stolen instruction must lead to its relocated copy: the
+    /// original is overwritten by the patch.
+    #[test]
+    fn relocated_jcc_into_the_stolen_range_targets_the_copy() {
+        // je $+5 ; nop ; nop ; nop ; xor eax, eax - the je skips the nops.
+        let code = [0x74, 0x03, 0x90, 0x90, 0x90, 0x31, 0xC0];
+        let (map, out) = relocate_at_distance(&code, 7, 0x1000).expect("should relocate");
+        // Unchanged, then the jump back from +7 to +7: 7 - (0x1000 + 7 + 5).
+        assert_eq!(out[..7], code);
+        assert_eq!(out[7..], [0xE9, 0xFB, 0xEF, 0xFF, 0xFF]);
+        assert_eq!(
+            target_from_source(&out, 0, 0x1000),
+            0x1000 + 5,
+            "the je must stay inside the trampoline"
+        );
+        assert_eq!(map.new_instruction_offsets, vec![0, 2, 3, 4, 5]);
+
+        // nop ; jne $-1 (back to the nop) ; nop ; nop
+        let code = [0x90, 0x75, 0xFD, 0x90, 0x90];
+        let (_, out) = relocate_at_distance(&code, 5, 0x1000).expect("should relocate");
+        assert_eq!(out[..5], code);
+        assert_eq!(out[5..], [0xE9, 0xFB, 0xEF, 0xFF, 0xFF]);
+        assert_eq!(target_from_source(&out, 1, 0x1000), 0x1000);
+    }
+
+    /// `jecxz`/`jrcxz`/`loop*` exist as `rel8` only. They relocate while the
+    /// target stays in reach and are refused otherwise.
+    #[test]
+    fn relocated_short_only_branches_are_kept_in_reach_or_refused() {
+        // E3 is jrcxz (jecxz on x86), 67 E3 jecxz (jcxz on x86), E2 loop,
+        // E1 loope, E0 loopne.
+        let forms: [&[u8]; 5] = [&[0xE3], &[0x67, 0xE3], &[0xE2], &[0xE1], &[0xE0]];
+        for opcode in forms {
+            let n = opcode.len();
+
+            // Target 0x10 past the branch, trampoline 0x1000 away: refused.
+            let mut code = opcode.to_vec();
+            code.extend_from_slice(&[0x10, 0x90, 0x90, 0x90]);
+            let err = relocate_at_distance(&code, code.len(), 0x1000)
+                .expect_err("an out-of-reach short-only branch must be refused");
+            assert!(err.contains("short-only branch"), "{opcode:02X?}: {err}");
+
+            // The same branch with the trampoline 0x40 away stays `rel8`:
+            // (n + 1 + 0x10) - (0x40 + n + 1) = -0x30. The jump back is short
+            // as well: (n + 4) - (0x40 + n + 4 + 2) = -0x42.
+            let (_, out) = relocate_at_distance(&code, code.len(), 0x40)
+                .unwrap_or_else(|e| panic!("{opcode:02X?} in reach should relocate: {e}"));
+            let mut want = opcode.to_vec();
+            want.extend_from_slice(&[0xD0, 0x90, 0x90, 0x90, 0xEB, 0xBE]);
+            assert_eq!(out, want, "{opcode:02X?}");
+            assert_eq!(
+                target_from_source(&out, 0, 0x40),
+                (n + 1 + 0x10) as i64,
+                "{opcode:02X?}"
+            );
+
+            // A target among the stolen instructions moves along with them.
+            let mut code = opcode.to_vec();
+            code.extend_from_slice(&[0x03, 0x90, 0x90, 0x90, 0x31, 0xC0]);
+            let (_, out) = relocate_at_distance(&code, code.len(), 0x1000)
+                .unwrap_or_else(|e| panic!("{opcode:02X?} into the range should relocate: {e}"));
+            assert_eq!(out[..code.len()], code, "{opcode:02X?}");
+            assert_eq!(
+                target_from_source(&out, 0, 0x1000),
+                (0x1000 + n + 1 + 3) as i64,
+                "{opcode:02X?}"
+            );
+        }
+    }
+
+    /// Runs relocated conditional branches both ways.
+    #[test]
+    fn relocated_jcc_executes_taken_and_not_taken() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        //  0: test ecx, ecx
+        //  2: je   +0xA
+        //  4: mov  eax, 1 ; ret
+        // 10: mov  eax, 2 ; ret
+        const CODE: [u8; 16] = [
+            0x85, 0xC9, 0x74, 0x06, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3, 0xB8, 0x02, 0x00, 0x00,
+            0x00, 0xC3,
+        ];
+        // The first argument is in ecx.
+        #[cfg(target_arch = "x86_64")]
+        type Probe = extern "C" fn(u32) -> u32;
+        #[cfg(target_arch = "x86")]
+        type Probe = extern "fastcall" fn(u32) -> u32;
+
+        // 4: the je leaves the stolen bytes. 15: it lands on a stolen `mov`.
+        for stolen_len in [4usize, 15] {
+            unsafe {
+                let base = VirtualAlloc(
+                    std::ptr::null(),
+                    0x2000,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_EXECUTE_READWRITE,
+                ) as *mut u8;
+                assert!(!base.is_null(), "setup allocation failed");
+                std::ptr::write_bytes(base, 0xCC, 0x2000);
+                std::ptr::copy_nonoverlapping(CODE.as_ptr(), base, CODE.len());
+                let tramp = base.add(0x1000);
+
+                let source: Probe = std::mem::transmute(base);
+                assert_eq!((source(0), source(1)), (2, 1), "baseline");
+
+                let map =
+                    Disassembler::relocate(base, tramp, stolen_len).expect("relocation failed");
+                super::reloc_check::verify(base, stolen_len, tramp, &map).expect("verify");
+
+                // A patch overwrites the stolen bytes, so the copy must not
+                // come back to them: make both stolen `mov`s load 99.
+                if stolen_len == 15 {
+                    *base.add(5) = 99;
+                    *base.add(11) = 99;
+                    assert_eq!((source(0), source(1)), (99, 99));
+                }
+
+                let run: Probe = std::mem::transmute(tramp);
+                assert_eq!(run(0), 2, "taken, stolen_len={stolen_len}");
+                assert_eq!(run(1), 1, "not taken, stolen_len={stolen_len}");
+                assert_eq!(run(7), 1, "not taken, stolen_len={stolen_len}");
+                assert_ne!(VirtualFree(base as _, 0, MEM_RELEASE), 0);
+            }
+        }
     }
 
     /// Deep random fuzzer: corpus-seeded mutations, many iterations. `#[ignore]`d

@@ -221,6 +221,121 @@ fn hotpatch_attaches_to_the_ucrt_allocator_functions() {
     }
 }
 
+/// Hooks the allocator entry points of ucrtbase for real, with detours that
+/// count the call and pass it on through the trampoline, and runs
+/// allocations through them.
+#[test]
+fn hotpatched_ucrt_allocator_keeps_working() {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+
+    type Malloc = unsafe extern "C" fn(usize) -> *mut c_void;
+    type Realloc = unsafe extern "C" fn(*mut c_void, usize) -> *mut c_void;
+    type Free = unsafe extern "C" fn(*mut c_void);
+
+    static ORIGINAL_MALLOC: AtomicUsize = AtomicUsize::new(0);
+    static ORIGINAL_REALLOC: AtomicUsize = AtomicUsize::new(0);
+    static ORIGINAL_FREE: AtomicUsize = AtomicUsize::new(0);
+    static MALLOCS: AtomicUsize = AtomicUsize::new(0);
+    static REALLOCS: AtomicUsize = AtomicUsize::new(0);
+    static FREES: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn malloc_detour(size: usize) -> *mut c_void {
+        MALLOCS.fetch_add(1, Ordering::SeqCst);
+        let original: Malloc =
+            unsafe { std::mem::transmute(ORIGINAL_MALLOC.load(Ordering::SeqCst)) };
+        unsafe { original(size) }
+    }
+    unsafe extern "C" fn realloc_detour(block: *mut c_void, size: usize) -> *mut c_void {
+        REALLOCS.fetch_add(1, Ordering::SeqCst);
+        let original: Realloc =
+            unsafe { std::mem::transmute(ORIGINAL_REALLOC.load(Ordering::SeqCst)) };
+        unsafe { original(block, size) }
+    }
+    unsafe extern "C" fn free_detour(block: *mut c_void) {
+        FREES.fetch_add(1, Ordering::SeqCst);
+        let original: Free = unsafe { std::mem::transmute(ORIGINAL_FREE.load(Ordering::SeqCst)) };
+        unsafe { original(block) }
+    }
+
+    let ucrt = unsafe { LoadLibraryA(c"ucrtbase.dll".as_ptr().cast()) };
+    assert!(!ucrt.is_null());
+    let export = |name: &std::ffi::CStr| {
+        unsafe { GetProcAddress(ucrt, name.as_ptr().cast()) }
+            .unwrap_or_else(|| panic!("{name:?} not exported")) as usize
+    };
+    let malloc: Malloc = unsafe { std::mem::transmute(export(c"malloc")) };
+    let realloc: Realloc = unsafe { std::mem::transmute(export(c"realloc")) };
+    let free: Free = unsafe { std::mem::transmute(export(c"free")) };
+
+    /// Allocates, grows and frees a set of blocks, checking their contents.
+    fn churn(malloc: Malloc, realloc: Realloc, free: Free) {
+        let mut blocks = Vec::new();
+        for i in 0..64usize {
+            let size = 16 + i * 24;
+            let block = unsafe { black_box(malloc)(size) } as *mut u8;
+            assert!(!block.is_null());
+            unsafe { std::ptr::write_bytes(block, i as u8, size) };
+            blocks.push((block, size));
+        }
+        for (i, (block, size)) in blocks.iter_mut().enumerate() {
+            let grown = unsafe { black_box(realloc)(block.cast(), *size * 3) } as *mut u8;
+            assert!(!grown.is_null());
+            let kept = unsafe { std::slice::from_raw_parts(grown, *size) };
+            assert!(
+                kept.iter().all(|&b| b == i as u8),
+                "block {i} lost its bytes"
+            );
+            *block = grown;
+        }
+        for (block, _) in blocks {
+            unsafe { black_box(free)(block.cast()) };
+        }
+    }
+
+    let mut tx = DetourTransaction::begin();
+    for (function, detour, original) in [
+        (
+            malloc as usize,
+            malloc_detour as *const () as usize,
+            &ORIGINAL_MALLOC,
+        ),
+        (
+            realloc as usize,
+            realloc_detour as *const () as usize,
+            &ORIGINAL_REALLOC,
+        ),
+        (
+            free as usize,
+            free_detour as *const () as usize,
+            &ORIGINAL_FREE,
+        ),
+    ] {
+        let trampoline = tx
+            .attach_hotpatch(function as *mut u8, detour as *const u8)
+            .expect("attach_hotpatch");
+        original.store(trampoline as usize, Ordering::SeqCst);
+    }
+    let hooks = tx.commit().expect("commit");
+    assert_eq!(hooks.len(), 3);
+
+    churn(malloc, realloc, free);
+    // Other code in the process may allocate as well.
+    assert!(MALLOCS.load(Ordering::SeqCst) >= 64);
+    assert!(REALLOCS.load(Ordering::SeqCst) >= 64);
+    assert!(FREES.load(Ordering::SeqCst) >= 64);
+
+    drop(hooks);
+    let counts = [&MALLOCS, &REALLOCS, &FREES].map(|count| count.load(Ordering::SeqCst));
+    churn(malloc, realloc, free);
+    assert_eq!(
+        [&MALLOCS, &REALLOCS, &FREES].map(|count| count.load(Ordering::SeqCst)),
+        counts,
+        "a detour ran after its hook was removed"
+    );
+}
+
 #[test]
 fn hotpatch_needs_padding_before_the_function() {
     let page = code_page(0xCC);

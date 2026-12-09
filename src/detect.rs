@@ -945,9 +945,10 @@ mod tests {
         );
 
         // jmp rel32 to the byte after it: a jump whose destination is known.
-        let jmp = classify_bytes(&[0xE9, 0x00, 0x00, 0x00, 0x00, 0xC3]);
+        let code = [0xE9, 0x00, 0x00, 0x00, 0x00, 0xC3];
+        let jmp = classify_bytes(&code);
         assert_eq!(jmp.kind, DetectedHookKind::InlineJump);
-        assert!(jmp.destination.is_some());
+        assert_eq!(jmp.destination, Some(code[5..].as_ptr()));
 
         // push imm32; ret
         let push_ret = classify_bytes(&[0x68, 0x78, 0x56, 0x34, 0x12, 0xC3]);

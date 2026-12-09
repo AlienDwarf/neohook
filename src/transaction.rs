@@ -3957,3 +3957,118 @@ mod thread_selection_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod shadow_stack_tests {
+    use super::*;
+    use std::arch::naked_asm;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    static PARKED: AtomicBool = AtomicBool::new(false);
+    static RELEASE: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn park() {
+        PARKED.store(true, Ordering::Release);
+        while !RELEASE.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Called by the target with the stack one slot off the ABI alignment.
+    #[cfg(target_arch = "x86_64")]
+    #[unsafe(naked)]
+    unsafe extern "C" fn park_shim() {
+        naked_asm!("sub rsp, 32", "call {park}", "add rsp, 32", "ret", park = sym park);
+    }
+
+    #[cfg(target_arch = "x86")]
+    #[unsafe(naked)]
+    unsafe extern "C" fn park_shim() {
+        naked_asm!("sub esp, 8", "call {park}", "add esp, 8", "ret", park = sym park);
+    }
+
+    /// Calls `callee` with its very first instruction, so the return address
+    /// lies inside the stolen bytes, then returns 1.
+    #[cfg(target_arch = "x86_64")]
+    #[unsafe(naked)]
+    unsafe extern "C" fn target(_callee: unsafe extern "C" fn()) -> u32 {
+        naked_asm!("call rcx", "mov eax, 1", "ret", "int3", "int3");
+    }
+
+    #[cfg(target_arch = "x86")]
+    #[unsafe(naked)]
+    unsafe extern "C" fn target(_callee: unsafe extern "C" fn()) -> u32 {
+        naked_asm!(
+            "call dword ptr [esp + 4]",
+            "mov eax, 1",
+            "ret",
+            "int3",
+            "int3"
+        );
+    }
+
+    unsafe extern "C" fn noop() {}
+
+    extern "C" fn detour(_callee: unsafe extern "C" fn()) -> u32 {
+        2
+    }
+
+    /// Clears the override even if the test fails.
+    struct ForcedShadowStacks;
+
+    impl ForcedShadowStacks {
+        fn new() -> Self {
+            crate::cfg::FORCE_SHADOW_STACKS.store(true, Ordering::Relaxed);
+            Self
+        }
+    }
+
+    impl Drop for ForcedShadowStacks {
+        fn drop(&mut self) {
+            crate::cfg::FORCE_SHADOW_STACKS.store(false, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn commit_fails_instead_of_rewriting_a_return_address_under_shadow_stacks() {
+        let worker = std::thread::spawn(|| unsafe { target(park_shim) });
+        let start = Instant::now();
+        while !PARKED.load(Ordering::Acquire) {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "the worker never parked"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let result = {
+            let _forced = ForcedShadowStacks::new();
+            let mut tx = TransactionCore::begin();
+            tx.attach(target as *const () as *mut u8, detour as *const u8)
+                .expect("attach");
+            tx.commit()
+        };
+
+        RELEASE.store(true, Ordering::Release);
+        assert_eq!(worker.join().expect("worker thread"), 1);
+
+        match result {
+            Err(DetourError::CommitFailed {
+                index: 0,
+                kind: HookKind::Inline,
+                source,
+            }) => assert!(
+                matches!(*source, DetourError::RelocationFailed),
+                "unexpected cause: {source:?}"
+            ),
+            Err(other) => panic!("unexpected error: {other:?}"),
+            Ok(_) => panic!("the commit rewrote a return address under a shadow stack"),
+        }
+        assert_eq!(
+            unsafe { target(noop) },
+            1,
+            "the failed commit left its hook"
+        );
+    }
+}

@@ -9,9 +9,11 @@
 //! installed, so it can be re-enabled cheaply. Each test toggles a hook back and
 //! forth and checks the observable behavior.
 
-use neohook::DetourTransaction;
 use neohook::api::*;
+use neohook::{DetourError, DetourTransaction, Hook};
 use std::hint::black_box;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
 // --- inline -----------------------------------------------------------------
 
@@ -127,6 +129,84 @@ fn instance_vtable_disable_enable_roundtrip() {
     drop(hooks);
     assert_eq!(obj.vptr, vtable.as_mut_ptr() as *mut u8);
     assert_eq!(unsafe { call_slot0(obj.vptr) }, 1);
+}
+
+// --- IAT ---------------------------------------------------------------------
+
+const FAKE_PID: u32 = 0x1234_5678;
+
+#[inline(never)]
+extern "system" fn pid_detour() -> u32 {
+    black_box(FAKE_PID)
+}
+
+#[test]
+fn iat_hook_disable_enable_roundtrip() {
+    // Calling it here makes the test binary import it from kernel32.
+    let pid = unsafe { GetCurrentProcessId() };
+    assert_ne!(pid, FAKE_PID);
+
+    let exe = unsafe { GetModuleHandleW(std::ptr::null()) };
+    let mut tx = DetourTransaction::begin();
+    tx.attach_iat(
+        exe,
+        "KERNEL32.dll",
+        "GetCurrentProcessId",
+        pid_detour as *const u8,
+    )
+    .expect("attach_iat should succeed");
+    let mut hooks = tx.commit().expect("commit should succeed");
+    assert!(matches!(hooks[0], Hook::Iat(_)));
+    assert!(hooks[0].is_enabled());
+    assert_eq!(unsafe { GetCurrentProcessId() }, FAKE_PID);
+
+    hooks[0].disable().expect("disable should succeed");
+    assert!(!hooks[0].is_enabled());
+    assert_eq!(unsafe { GetCurrentProcessId() }, pid);
+
+    hooks[0].enable().expect("enable should succeed");
+    assert!(hooks[0].is_enabled());
+    assert_eq!(unsafe { GetCurrentProcessId() }, FAKE_PID);
+
+    // Enabling again is a no-op.
+    hooks[0].enable().expect("redundant enable should succeed");
+    assert_eq!(unsafe { GetCurrentProcessId() }, FAKE_PID);
+
+    drop(hooks);
+    assert_eq!(unsafe { GetCurrentProcessId() }, pid);
+}
+
+#[test]
+fn iat_hook_cannot_be_enabled_after_detach() {
+    let pid = unsafe { GetCurrentProcessId() };
+
+    let exe = unsafe { GetModuleHandleW(std::ptr::null()) };
+    let mut tx = DetourTransaction::begin();
+    tx.attach_iat(
+        exe,
+        "KERNEL32.dll",
+        "GetCurrentProcessId",
+        pid_detour as *const u8,
+    )
+    .expect("attach_iat should succeed");
+    let mut hooks = tx.commit().expect("commit should succeed");
+    assert_eq!(unsafe { GetCurrentProcessId() }, FAKE_PID);
+
+    let mut tx = DetourTransaction::begin();
+    tx.detach(&mut hooks[0]).expect("detach should queue");
+    tx.commit().expect("detach commit should succeed");
+    assert_eq!(unsafe { GetCurrentProcessId() }, pid);
+    assert!(!hooks[0].is_enabled());
+
+    assert!(matches!(
+        hooks[0].enable(),
+        Err(DetourError::InvalidParameter)
+    ));
+    assert!(!hooks[0].is_enabled());
+    assert_eq!(unsafe { GetCurrentProcessId() }, pid);
+
+    drop(hooks);
+    assert_eq!(unsafe { GetCurrentProcessId() }, pid);
 }
 
 // --- FFI ---------------------------------------------------------------------

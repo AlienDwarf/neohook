@@ -53,7 +53,13 @@ fn iat_attach_rejects_invalid_module_handles() {
         "GetTickCount",
         dummy_detour as *const u8,
     );
-    assert!(res_fake.is_err());
+    assert!(
+        matches!(
+            res_fake,
+            Err(DetourError::Iat(IatHookError::InvalidPeImage))
+        ),
+        "{res_fake:?}"
+    );
 
     let res_null = tx.attach_iat(
         ptr::null_mut(),
@@ -61,7 +67,11 @@ fn iat_attach_rejects_invalid_module_handles() {
         "GetTickCount",
         dummy_detour as *const u8,
     );
-    assert!(res_null.is_err());
+    // A null handle fails the readability check before the PE is parsed.
+    assert!(
+        matches!(res_null, Err(DetourError::InvalidParameter)),
+        "{res_null:?}"
+    );
 }
 
 #[test]

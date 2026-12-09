@@ -90,7 +90,10 @@ fn reused_call_site_rejects_a_second_live_hook() {
 
     let hooks = hook_plus_1000(first_target).expect("first install");
     assert!(
-        hook_plus_1000(second_target).is_err(),
+        matches!(
+            hook_plus_1000(second_target),
+            Err(DetourError::InvalidParameter)
+        ),
         "a call site can only drive one live hook"
     );
 

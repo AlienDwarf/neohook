@@ -12,9 +12,10 @@
 //! Each race runs in a child process, so a crash is reported as a failed test
 //! instead of taking the whole test binary down.
 
+mod common;
+
 use neohook::{DetourTransaction, Hook, Int3Hook};
 use std::hint::black_box;
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
@@ -35,28 +36,7 @@ fn run_in_child(test_name: &str, body: fn()) {
         return;
     }
 
-    let exe = std::env::current_exe().expect("current_exe");
-    let mut child = Command::new(exe)
-        .args([test_name, "--exact", "--test-threads=1"])
-        .env(CHILD_ENV, test_name)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn child test process");
-
-    let start = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().expect("wait for child") {
-            assert!(status.success(), "child race failed: {status}");
-            return;
-        }
-        if start.elapsed() > TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("child did not finish within {TIMEOUT:?}");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    common::run_test_in_child(test_name, CHILD_ENV, test_name, TIMEOUT, "timeout");
 }
 
 /// Two never-called functions (NOP sleds ending in `ret`) on one read-only

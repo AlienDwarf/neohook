@@ -7,7 +7,7 @@
 //! hook used to relocate the `0xCC` into its trampoline, so calling the
 //! original raised a breakpoint no handler claimed.
 
-use neohook::{DetourTransaction, Int3Hook, Int3HookError};
+use neohook::{DetourError, DetourTransaction, Int3Hook, Int3HookError};
 use std::hint::black_box;
 
 #[inline(never)]
@@ -38,9 +38,10 @@ fn inline_attach_on_an_int3_hooked_target_is_refused() {
         .expect("INT3 hook installs");
 
     let mut tx = DetourTransaction::begin();
+    let refused = tx.attach(target_a as *mut u8, inline_detour as *const u8);
     assert!(
-        tx.attach(target_a as *mut u8, inline_detour as *const u8)
-            .is_err()
+        matches!(refused, Err(DetourError::InvalidParameter)),
+        "{refused:?}"
     );
     drop(tx);
     assert_eq!(target_a(1), 6);

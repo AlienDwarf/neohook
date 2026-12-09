@@ -10,12 +10,15 @@
 //! The scenario runs in a child process, since a double patch can corrupt the
 //! gateway and crash.
 
+mod common;
+
 use neohook::{DetourError, DetourTransaction};
 use std::hint::black_box;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 const CHILD_ENV: &str = "NEOHOOK_GATEWAY_DOUBLE_CHAIN_CHILD";
+const TIMEOUT: Duration = Duration::from_secs(60);
 
 static ORIG_A: AtomicUsize = AtomicUsize::new(0);
 static ORIG_B: AtomicUsize = AtomicUsize::new(0);
@@ -132,22 +135,11 @@ fn a_gateway_carries_at_most_one_chained_hook() {
         return;
     }
 
-    let exe = std::env::current_exe().expect("current_exe");
-    let output = Command::new(exe)
-        .args([
-            "a_gateway_carries_at_most_one_chained_hook",
-            "--exact",
-            "--test-threads=1",
-            "--nocapture",
-        ])
-        .env(CHILD_ENV, "1")
-        .stdin(Stdio::null())
-        .output()
-        .expect("run child test process");
-    assert!(
-        output.status.success(),
-        "child failed: {}\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
+    common::run_test_in_child(
+        "a_gateway_carries_at_most_one_chained_hook",
+        CHILD_ENV,
+        "1",
+        TIMEOUT,
+        "timeout",
     );
 }

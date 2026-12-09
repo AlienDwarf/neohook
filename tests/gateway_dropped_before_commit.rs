@@ -11,7 +11,7 @@
 //! unhook that later restores its bytes, would write into freed memory that may
 //! already hold another hook's trampoline.
 
-use neohook::DetourTransaction;
+use neohook::{DetourError, DetourTransaction, HookKind};
 use std::hint::black_box;
 
 #[inline(never)]
@@ -47,13 +47,22 @@ fn chaining_onto_a_gateway_dropped_before_commit_fails() {
     assert_eq!(target(1), 4, "the base hook is gone");
 
     let result = chain.commit();
-    let installed = result.is_ok();
+    let refused = match &result {
+        Err(DetourError::CommitFailed {
+            index: 0,
+            kind: HookKind::Inline,
+            source,
+        }) => matches!(**source, DetourError::InvalidParameter),
+        _ => false,
+    };
+    let error = result.as_ref().err().map(ToString::to_string);
     drop(result);
     neohook::reclaim();
 
     assert!(
-        !installed,
-        "a hook chained onto a gateway that was dropped before the commit was installed"
+        refused,
+        "a hook chained onto a gateway that was dropped before the commit \
+         must fail the commit at that hook: {error:?}"
     );
     assert_eq!(target(1), 4);
 }

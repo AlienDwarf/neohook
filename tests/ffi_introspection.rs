@@ -16,7 +16,10 @@ use std::ffi::{CStr, CString};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::Foundation::HMODULE;
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::LibraryLoader::{
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW, GetProcAddress,
+};
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
 };
@@ -92,6 +95,40 @@ fn entry_point_from_headers(base: HMODULE) -> *mut u8 {
     }
 }
 
+/// `SizeOfImage` of the image at `base`, read from its headers.
+fn size_of_image_from_headers(base: HMODULE) -> u32 {
+    let base = base as *const u8;
+    unsafe {
+        let nt = base.add(base.add(0x3C).cast::<u32>().read_unaligned() as usize);
+        // Signature (4) + file header (20), then 56 bytes into the optional
+        // header, for PE32 and PE32+ alike.
+        nt.add(4 + 20 + 56).cast::<u32>().read_unaligned()
+    }
+}
+
+/// The addresses the export directory of the image at `base` occupies, read
+/// from its headers. An export whose address lies in there is a forwarder.
+fn export_directory_range(base: HMODULE) -> std::ops::Range<usize> {
+    let base = base as *const u8;
+    unsafe {
+        let nt = base.add(base.add(0x3C).cast::<u32>().read_unaligned() as usize);
+        let optional = nt.add(4 + 20);
+        // The data directories follow 96 bytes of PE32 or 112 bytes of PE32+
+        // optional header; the export directory is the first of them.
+        let pe32_plus = optional.cast::<u16>().read_unaligned() == 0x20B;
+        let directory = optional.add(if pe32_plus { 112 } else { 96 });
+        let rva = directory.cast::<u32>().read_unaligned() as usize;
+        let size = directory.add(4).cast::<u32>().read_unaligned() as usize;
+        let start = base as usize + rva;
+        start..start + size
+    }
+}
+
+/// What `GetProcAddress` resolves `name` (a string or an ordinal) to.
+unsafe fn proc_address(module: HMODULE, name: *const u8) -> Option<usize> {
+    unsafe { GetProcAddress(module, name) }.map(|f| f as usize)
+}
+
 /// Builds an all-fixed IDA signature from the first `len` bytes at `addr`.
 fn signature_from(addr: *const u8, len: usize) -> CString {
     let bytes = unsafe { std::slice::from_raw_parts(addr, len) };
@@ -150,19 +187,53 @@ fn ffi_enumerate_modules_exposes_fields_and_frees() {
         let len = detours_modules_len(handle);
         assert!(len > 0, "the process has at least one module");
 
-        // Every entry must surface a base, a non-empty name, and a plausible size.
-        let mut saw_named = false;
+        // The file name of this executable, as the system reports it.
+        let exe = GetModuleHandleW(ptr::null());
+        let mut path = [0u16; 1024];
+        let path_len = GetModuleFileNameW(exe, path.as_mut_ptr(), path.len() as u32) as usize;
+        assert!(path_len > 0 && path_len < path.len());
+        let path = String::from_utf16(&path[..path_len]).expect("executable path");
+        let exe_name = path.rsplit('\\').next().unwrap();
+
+        // Every entry is a mapped image: its size is the one in its headers.
+        let mut saw_exe = false;
+        let mut saw_kernel32 = false;
         for i in 0..len {
             let base = detours_modules_base(handle, i);
             assert!(!base.is_null());
-            let _size = detours_modules_size(handle, i);
             let name = detours_modules_name(handle, i);
             assert!(!name.is_null());
-            if !CStr::from_ptr(name).to_bytes().is_empty() {
-                saw_named = true;
+            let name = CStr::from_ptr(name).to_str().expect("module name");
+            assert!(!name.is_empty());
+
+            // The system knows the base as that of a loaded module.
+            let mut owner: HMODULE = ptr::null_mut();
+            let found = GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                base.cast(),
+                &mut owner,
+            );
+            assert_ne!(found, 0, "{name} at {base:p} is not a module");
+            assert_eq!(owner, base, "{name}");
+
+            assert_eq!(
+                detours_modules_size(handle, i),
+                size_of_image_from_headers(base),
+                "size of {name}"
+            );
+
+            if base == exe {
+                assert!(name.eq_ignore_ascii_case(exe_name), "{name} != {exe_name}");
+                saw_exe = true;
+            }
+            if name.eq_ignore_ascii_case("kernel32.dll") {
+                assert_eq!(base, kernel32());
+                saw_kernel32 = true;
             }
         }
-        assert!(saw_named);
+        assert!(saw_exe, "the executable itself must be listed");
+        assert!(saw_kernel32, "kernel32.dll must be listed");
 
         // Out-of-bounds index is a defined null / zero, not a panic.
         assert!(detours_modules_base(handle, len + 100).is_null());
@@ -210,20 +281,86 @@ fn ffi_enumerate_exports_exposes_fields_and_frees() {
         let len = detours_exports_len(handle);
         assert!(len > 0, "kernel32 exports a lot");
 
-        let mut saw_name = false;
-        let mut saw_address = false;
+        let directory = export_directory_range(kernel32());
+        let ntdll = GetModuleHandleW(windows_sys::core::w!("ntdll.dll"));
+        assert!(!ntdll.is_null());
+
+        let mut named = 0;
+        let mut ntdll_forwarders = 0;
+        let mut get_proc_address_forwarder = None;
+        let mut heap_alloc_forwarder = None;
         for i in 0..len {
-            let _ord = detours_exports_ordinal(handle, i);
-            if !detours_exports_name(handle, i).is_null() {
-                saw_name = true;
+            let ordinal = detours_exports_ordinal(handle, i);
+            let name = detours_exports_name(handle, i);
+            let address = detours_exports_address(handle, i);
+            let forwarder = detours_exports_forwarder(handle, i);
+            assert!(!address.is_null());
+            assert!(ordinal <= u32::from(u16::MAX), "ordinal {ordinal}");
+            let label = if name.is_null() {
+                format!("#{ordinal}")
+            } else {
+                CStr::from_ptr(name).to_string_lossy().into_owned()
+            };
+
+            if !directory.contains(&(address as usize)) {
+                // Code or data of kernel32 itself: what the loader hands out
+                // for the ordinal and for the name.
+                assert!(forwarder.is_null(), "{label} is not a forwarder");
+                assert_eq!(
+                    proc_address(kernel32(), ordinal as usize as *const u8),
+                    Some(address as usize),
+                    "{label} by ordinal {ordinal}"
+                );
+                if !name.is_null() {
+                    assert_eq!(
+                        proc_address(kernel32(), name.cast()),
+                        Some(address as usize),
+                        "{label} by name"
+                    );
+                    named += 1;
+                }
+                if label == "GetProcAddress" {
+                    get_proc_address_forwarder = Some(None);
+                }
+                continue;
             }
-            if !detours_exports_address(handle, i).is_null() {
-                saw_address = true;
+
+            // A forwarder: the address is that of its "DLL.Name" string.
+            assert!(!forwarder.is_null(), "{label} is a forwarder");
+            let forwarder = CStr::from_ptr(forwarder);
+            assert_eq!(forwarder, CStr::from_ptr(address.cast()), "{label}");
+            let text = forwarder.to_str().expect("forwarder string");
+            let (dll, function) = text.split_once('.').expect("DLL.Name");
+            assert!(!dll.is_empty() && !function.is_empty(), "{label}: {text}");
+
+            // ntdll is always loaded, so the loader resolves these forwarders
+            // without loading anything.
+            if dll.eq_ignore_ascii_case("ntdll") && !function.starts_with('#') && !name.is_null() {
+                let function = CString::new(function).unwrap();
+                let resolved = proc_address(ntdll, function.as_ptr().cast());
+                assert!(resolved.is_some(), "{label}: {text}");
+                assert_eq!(proc_address(kernel32(), name.cast()), resolved, "{label}");
+                ntdll_forwarders += 1;
             }
-            // forwarder is allowed to be null for most entries; just touch it.
-            let _ = detours_exports_forwarder(handle, i);
+            if label == "GetProcAddress" {
+                get_proc_address_forwarder = Some(Some(text.to_owned()));
+            }
+            if label == "HeapAlloc" {
+                heap_alloc_forwarder = Some(text.to_owned());
+            }
         }
-        assert!(saw_name && saw_address);
+        assert!(named > 0, "kernel32 has named exports of its own");
+        assert!(ntdll_forwarders > 0, "kernel32 forwards exports to ntdll");
+        assert_eq!(
+            get_proc_address_forwarder,
+            Some(None),
+            "GetProcAddress is exported and implemented by kernel32"
+        );
+        assert_eq!(
+            heap_alloc_forwarder.as_deref(),
+            Some("NTDLL.RtlAllocateHeap"),
+            "HeapAlloc is a forwarder"
+        );
 
         // Out-of-bounds.
         assert_eq!(detours_exports_ordinal(handle, len + 100), 0);
@@ -265,23 +402,48 @@ fn ffi_enumerate_imports_exposes_fields_and_frees() {
         let len = detours_imports_len(handle);
         assert!(len > 0, "the test exe imports from at least one DLL");
 
-        let mut saw_dll = false;
+        // This test calls GetCurrentProcessId, so the executable imports it.
+        assert_eq!(GetCurrentProcessId(), std::process::id());
+        let expected = proc_address(kernel32(), c"GetCurrentProcessId".as_ptr().cast())
+            .expect("GetCurrentProcessId");
+
+        let mut found = 0;
         for i in 0..len {
             let dll = detours_imports_dll(handle, i);
             assert!(!dll.is_null());
-            if !CStr::from_ptr(dll).to_bytes().is_empty() {
-                saw_dll = true;
-            }
-            // A given import is either by-name or by-ordinal.
+            let dll = CStr::from_ptr(dll).to_str().expect("dll name");
+            assert!(!dll.is_empty());
+
+            // A given import is either by-name or by-ordinal, never both.
             let ord = detours_imports_ordinal(handle, i);
             let name = detours_imports_name(handle, i);
-            assert!(
-                ord != u32::MAX || !name.is_null(),
-                "an import must have a name or an ordinal"
+            assert_ne!(
+                ord == u32::MAX,
+                name.is_null(),
+                "an import has either a name or an ordinal (ordinal {ord:#x})"
             );
-            let _ = detours_imports_address(handle, i);
+            assert!(ord == u32::MAX || ord <= u32::from(u16::MAX));
+
+            // The loader has bound every import of a running executable.
+            let address = detours_imports_address(handle, i);
+            assert!(!address.is_null());
+
+            if name.is_null() || !dll.eq_ignore_ascii_case("kernel32.dll") {
+                continue;
+            }
+            // Bound to what the loader resolves the name to.
+            let label = CStr::from_ptr(name).to_string_lossy();
+            assert_eq!(
+                Some(address as usize),
+                proc_address(kernel32(), name.cast()),
+                "kernel32!{label}"
+            );
+            if label == "GetCurrentProcessId" {
+                assert_eq!(address as usize, expected);
+                found += 1;
+            }
         }
-        assert!(saw_dll);
+        assert!(found > 0, "GetCurrentProcessId must be among the imports");
 
         // Out-of-bounds: ordinal sentinel is u32::MAX.
         assert!(detours_imports_dll(handle, len + 100).is_null());
@@ -628,6 +790,82 @@ fn ffi_resolve_relative_decodes_a_synthetic_call() {
     }
 }
 
+#[test]
+fn ffi_resolve_follows_backward_and_forward_displacements() {
+    // nop * 8; call -13; jmp +0x20; je -0x80
+    let mut code = [0x90u8; 32];
+    code[8] = 0xE8;
+    code[9..13].copy_from_slice(&(-13i32).to_le_bytes());
+    code[13] = 0xE9;
+    code[14..18].copy_from_slice(&0x20i32.to_le_bytes());
+    code[18..20].copy_from_slice(&[0x0F, 0x84]);
+    code[20..24].copy_from_slice(&(-0x80i32).to_le_bytes());
+    let base = code.as_ptr();
+
+    unsafe {
+        // The call ends at offset 13 and so lands on offset 0.
+        assert_eq!(detours_resolve_call_target(base.add(8)), base);
+        assert_eq!(detours_resolve_relative(base.add(8), 1, 5), base);
+
+        // The jump ends at offset 18.
+        assert_eq!(
+            detours_resolve_call_target(base.add(13)),
+            base.add(18 + 0x20)
+        );
+        assert_eq!(
+            detours_resolve_relative(base.add(13), 1, 5),
+            base.add(18 + 0x20)
+        );
+
+        // The conditional jump ends at offset 24; its displacement sits two
+        // bytes in.
+        let before_buffer = base.wrapping_add(24).wrapping_sub(0x80);
+        assert_eq!(detours_resolve_call_target(base.add(18)), before_buffer);
+        assert_eq!(detours_resolve_relative(base.add(18), 2, 6), before_buffer);
+
+        // A nop is no branch.
+        assert!(detours_resolve_call_target(base).is_null());
+    }
+}
+
+#[test]
+fn ffi_resolve_rip_relative_decodes_a_lea() {
+    // lea rax, [rip + 0x1234]; lea rax, [rip - 0x40]; mov rax, [rcx]
+    let mut code = [0x90u8; 24];
+    code[0..3].copy_from_slice(&[0x48, 0x8D, 0x05]);
+    code[3..7].copy_from_slice(&0x1234i32.to_le_bytes());
+    code[7..10].copy_from_slice(&[0x48, 0x8D, 0x05]);
+    code[10..14].copy_from_slice(&(-0x40i32).to_le_bytes());
+    code[14..17].copy_from_slice(&[0x48, 0x8B, 0x01]);
+    let base = code.as_ptr();
+
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(detours_resolve_rip_relative(base), base.add(7 + 0x1234));
+            assert_eq!(
+                detours_resolve_rip_relative(base.add(7)),
+                base.wrapping_add(14).wrapping_sub(0x40)
+            );
+            // The raw form agrees with the decoder.
+            assert_eq!(
+                detours_resolve_relative(base, 3, 7),
+                detours_resolve_rip_relative(base)
+            );
+        }
+        // x86 has no RIP-relative operands: the same bytes are `dec eax` there.
+        #[cfg(target_arch = "x86")]
+        {
+            assert!(detours_resolve_rip_relative(base).is_null());
+            assert!(detours_resolve_rip_relative(base.add(7)).is_null());
+        }
+
+        // A memory operand that is not RIP-relative, and no memory operand.
+        assert!(detours_resolve_rip_relative(base.add(14)).is_null());
+        assert!(detours_resolve_rip_relative(base.add(17)).is_null());
+    }
+}
+
 // --- VEH ---------------------------------------------------------------------
 
 #[test]
@@ -761,13 +999,13 @@ fn ffi_midhook_install_runs_handler_and_unhooks() {
         let hook = detours_midhook_install(mid_target as *const u8, Some(handler));
         assert!(!hook.is_null());
 
-        let _ = mid_target(41);
+        assert_eq!(mid_target(41), 42, "the hooked function still computes");
         assert!(MID_RAN.load(Ordering::SeqCst), "handler must fire");
 
         assert_eq!(detours_midhook_unhook(hook), 1);
 
         MID_RAN.store(false, Ordering::SeqCst);
-        let _ = mid_target(41);
+        assert_eq!(mid_target(41), 42, "restored after unhook");
         assert!(
             !MID_RAN.load(Ordering::SeqCst),
             "handler must not fire after unhook"
@@ -1082,5 +1320,61 @@ fn ffi_scan_module_hooks() {
         assert!(function.ends_with("!GetCurrentProcessId"), "{function}");
         let module = CStr::from_ptr(hook.destination_module.as_ptr());
         assert_eq!(module.to_bytes(), name.as_bytes());
+    }
+}
+
+/// `int add(int, int)` in the native convention of the target.
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+extern "C" fn add_two_ints() {
+    std::arch::naked_asm!("mov eax, ecx", "add eax, edx", "ret");
+}
+
+#[cfg(target_arch = "x86")]
+#[unsafe(naked)]
+extern "C" fn add_two_ints() {
+    std::arch::naked_asm!("mov eax, [esp + 4]", "add eax, [esp + 8]", "ret 8");
+}
+
+#[test]
+fn ffi_infer_signature_by_address_fills_the_struct() {
+    // Preset to values the analysis never produces for this function.
+    let mut sig: DetoursSignature = unsafe { std::mem::zeroed() };
+    sig.arg_count = 99;
+    sig.returns = DETOURS_VALUE_KIND_UNKNOWN;
+    sig.truncated = 1;
+
+    let ok = unsafe { detours_infer_signature(add_two_ints as *const u8, &mut sig) };
+    assert_eq!(ok, 1);
+    assert_eq!(sig.arg_count, 2);
+    assert_eq!(sig.truncated, 0);
+    assert_eq!(sig.has_return, 1);
+    assert_eq!(sig.returns, DETOURS_VALUE_KIND_INT32);
+    for arg in &sig.args[..2] {
+        assert_eq!(arg.kind, DETOURS_VALUE_KIND_INT32);
+    }
+    // Slots past `arg_count` are cleared.
+    assert_eq!(sig.args[2].on_stack, 0);
+    assert_eq!(sig.args[2].register_name, [0; 8]);
+
+    let register = |index: usize| {
+        unsafe { CStr::from_ptr(sig.args[index].register_name.as_ptr()) }
+            .to_str()
+            .unwrap()
+    };
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert_eq!(sig.convention, DETOURS_CONVENTION_WIN64);
+        assert_eq!(sig.stack_cleanup, 0);
+        assert_eq!((register(0), register(1)), ("rcx", "rdx"));
+        assert_eq!((sig.args[0].on_stack, sig.args[1].on_stack), (0, 0));
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        assert_eq!(sig.convention, DETOURS_CONVENTION_STDCALL);
+        assert_eq!(sig.stack_cleanup, 8);
+        assert_eq!((register(0), register(1)), ("", ""));
+        assert_eq!((sig.args[0].on_stack, sig.args[1].on_stack), (1, 1));
+        assert_eq!((sig.args[0].stack_offset, sig.args[1].stack_offset), (4, 8));
     }
 }

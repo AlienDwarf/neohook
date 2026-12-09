@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 
 use neohook::{
     DetourError, DetourTransaction, Pattern, get_module_handle, scan, scan_all, scan_module,
-    scan_range,
+    scan_module_all, scan_module_by_name, scan_range, scan_range_all,
 };
 use windows_sys::Win32::Foundation::HMODULE;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
@@ -68,10 +68,12 @@ fn scan_finds_pattern_in_a_plain_slice() {
 #[test]
 fn scan_range_round_trips_a_local_function() {
     let target = add_numbers as *const u8;
-    let pat = signature_from(target, 16);
+    let pat = signature_from(target, 20);
 
-    // Scan a window that comfortably contains the function.
-    let found = unsafe { scan_range(target, 256, &pat) }.expect("signature should resolve");
+    // Scan a window that starts before the function, so the match is not at
+    // offset 0, and comfortably contains it.
+    let start = unsafe { target.sub(64) };
+    let found = unsafe { scan_range(start, 64 + 256, &pat) }.expect("signature should resolve");
     assert_eq!(
         found, target,
         "scan_range should land on the function start"
@@ -170,7 +172,130 @@ fn scan_module_by_name_matches_get_module_handle_path() {
         neohook::find_function("kernel32.dll", "GetProcAddress").expect("GetProcAddress resolves");
     let pat = signature_from(target, 12);
 
+    let by_name = scan_module_by_name("kernel32.dll", &pat).expect("signature resolves by name");
+    assert_eq!(by_name, target);
+
     let h = get_module_handle("kernel32.dll").expect("kernel32 handle");
-    let found = unsafe { scan_module(h, &pat) }.expect("signature resolves in kernel32");
-    assert_eq!(found, target);
+    let by_handle = unsafe { scan_module(h, &pat) }.expect("signature resolves in kernel32");
+    assert_eq!(by_handle, by_name);
+}
+
+/// A buffer of `nop` with three matches of [`marker`]: near the start, in the
+/// middle and in its last four bytes.
+fn marked_haystack() -> [u8; 128] {
+    let mut haystack = [0x90u8; 128];
+    for offset in [3, 40, 124] {
+        haystack[offset..offset + 4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    }
+    // The wildcard position may hold anything.
+    haystack[42] = 0x11;
+    haystack
+}
+
+fn marker() -> Pattern {
+    Pattern::parse("DE AD ? EF").unwrap()
+}
+
+#[test]
+fn scan_range_all_reports_every_match() {
+    let haystack = marked_haystack();
+    let base = haystack.as_ptr();
+
+    let found = unsafe { scan_range_all(base, haystack.len(), &marker()) };
+    assert_eq!(
+        found,
+        unsafe { vec![base.add(3), base.add(40), base.add(124)] },
+        "all three, the last one ending with the range"
+    );
+    assert_eq!(
+        unsafe { scan_range(base, haystack.len(), &marker()) },
+        Some(unsafe { base.add(3) })
+    );
+
+    // A range that starts behind the first match.
+    let found = unsafe { scan_range_all(base.add(4), haystack.len() - 4, &marker()) };
+    assert_eq!(found, unsafe { vec![base.add(40), base.add(124)] });
+}
+
+#[test]
+fn scan_range_all_skips_a_match_that_straddles_the_end() {
+    let haystack = marked_haystack();
+    let base = haystack.as_ptr();
+    let first_two = unsafe { vec![base.add(3), base.add(40)] };
+
+    // One byte short of the last match.
+    let found = unsafe { scan_range_all(base, haystack.len() - 1, &marker()) };
+    assert_eq!(found, first_two);
+
+    // The range ends exactly with the second match, then one byte before.
+    assert_eq!(unsafe { scan_range_all(base, 44, &marker()) }, first_two);
+    assert_eq!(unsafe { scan_range_all(base, 43, &marker()) }, unsafe {
+        vec![base.add(3)]
+    });
+}
+
+#[test]
+fn scan_range_all_returns_nothing_without_a_match() {
+    let haystack = marked_haystack();
+    let base = haystack.as_ptr();
+
+    let absent = Pattern::parse("DE AD BE EE").unwrap();
+    assert!(unsafe { scan_range_all(base, haystack.len(), &absent) }.is_empty());
+
+    // A null start and a range shorter than the pattern.
+    assert!(unsafe { scan_range_all(std::ptr::null(), haystack.len(), &marker()) }.is_empty());
+    assert!(unsafe { scan_range_all(base.add(3), 3, &marker()) }.is_empty());
+}
+
+/// Twelve bytes that occur nowhere else in the code of this binary; the
+/// pattern below is text and lives in a data section.
+#[unsafe(naked)]
+extern "C" fn marked_a() {
+    std::arch::naked_asm!(
+        "ret",
+        ".byte 0x4E, 0x65, 0x6F, 0x53, 0x63, 0x61, 0x6E, 0xA7, 0x5D, 0xC2, 0x19, 0xE4",
+    )
+}
+
+/// The same marker, one byte further in.
+#[unsafe(naked)]
+extern "C" fn marked_b() {
+    std::arch::naked_asm!(
+        "nop",
+        "ret",
+        ".byte 0x4E, 0x65, 0x6F, 0x53, 0x63, 0x61, 0x6E, 0xA7, 0x5D, 0xC2, 0x19, 0xE4",
+    )
+}
+
+#[test]
+fn scan_module_all_reports_every_match_in_the_code() {
+    let pat = Pattern::parse("4E 65 6F 53 63 61 6E A7 ?? C2 19 E4").unwrap();
+    let mut expected = unsafe {
+        vec![
+            (marked_a as *const u8).add(1),
+            (marked_b as *const u8).add(2),
+        ]
+    };
+    expected.sort();
+
+    let found = unsafe { scan_module_all(main_module(), &pat) };
+    assert_eq!(found, expected);
+    // The single-match scan returns the lower of the two.
+    assert_eq!(
+        unsafe { scan_module(main_module(), &pat) },
+        Some(expected[0])
+    );
+}
+
+#[test]
+fn scan_module_all_returns_nothing_without_a_match() {
+    let absent = Pattern::parse("4E 65 6F 53 63 61 6E A7 5D C2 19 E5").unwrap();
+    assert!(unsafe { scan_module_all(main_module(), &absent) }.is_empty());
+
+    // Not a module: the headers do not parse.
+    let pat = Pattern::parse("4E 65 6F 53").unwrap();
+    assert!(unsafe { scan_module_all(std::ptr::null_mut(), &pat) }.is_empty());
+    let mut not_a_module = [0u8; 64];
+    let fake = not_a_module.as_mut_ptr() as HMODULE;
+    assert!(unsafe { scan_module_all(fake, &pat) }.is_empty());
 }

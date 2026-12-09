@@ -103,6 +103,9 @@ jobs:
       # and every indirect call is instrumented. Confirms CFG-aware hooking keeps
       # hooks correct while registering call targets via SetProcessValidCallTargets.
       RUSTFLAGS: "-C control-flow-guard=yes"
+      # Makes tests/cfg.rs fail, instead of skip, if the process does not
+      # enforce CFG after all.
+      NEOHOOK_EXPECT_CFG: "1"
     steps:
       - uses: actions/checkout@v4
 

@@ -12,12 +12,12 @@
 //! "called" and "unhook restores" tests on every target.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 // AtomicU64 backs the register-observation statics, which are x86_64-only.
 #[cfg(target_arch = "x86_64")]
 use std::sync::atomic::AtomicU64;
 
-use neohook::{HookContext, MidHook};
+use neohook::{DetourError, HookContext, MidHook};
 
 // Installing a MidHook suspends every other thread for the duration of the
 // patch. The default test runner executes these tests in parallel, so two
@@ -242,28 +242,115 @@ fn handler_can_redirect_control_flow() {
     assert_eq!(redir_original(5), 15, "original restored after unhook");
 }
 
-#[test]
-fn resume_address_is_past_the_patched_bytes() {
-    let _serial = install_guard();
-    let hook =
-        unsafe { MidHook::install(redir_original as *const u8, observe_handler) }.expect("install");
+// Code with known instruction lengths, the same on both architectures:
+//
+//    0: xor eax, eax    (2 bytes)
+//    2: add eax, 10     (5 bytes)
+//    7: add eax, 100    (3 bytes)
+//   10: ret
+//
+// The stub is allocated near the target, so the patch is a 5-byte jump.
+const RESUME_PROBE: [u8; 11] = [
+    0x31, 0xC0, 0x05, 0x0A, 0x00, 0x00, 0x00, 0x83, 0xC0, 0x64, 0xC3,
+];
 
-    let target = hook.target() as usize;
-    let resume = hook.resume_address() as usize;
-    // resume == target + stolen_len; the patch steals at least a 5-byte jmp and
-    // never an unreasonable amount.
-    assert!(
-        resume > target && resume - target >= 5 && resume - target <= 24,
-        "resume_address ({resume:#x}) must sit just past the patch at target ({target:#x})"
-    );
+/// Copies `RESUME_PROBE` to a fresh executable page.
+fn resume_probe_page() -> *mut u8 {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc,
+    };
+    let page = unsafe {
+        VirtualAlloc(
+            std::ptr::null(),
+            4096,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_EXECUTE_READWRITE,
+        )
+    } as *mut u8;
+    assert!(!page.is_null());
+    unsafe {
+        std::ptr::write_bytes(page, 0xCC, 4096);
+        std::ptr::copy_nonoverlapping(RESUME_PROBE.as_ptr(), page, RESUME_PROBE.len());
+    }
+    page
+}
+
+fn free_page(page: *mut u8) {
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+    assert_ne!(unsafe { VirtualFree(page.cast(), 0, MEM_RELEASE) }, 0);
+}
+
+#[test]
+fn resume_address_is_past_the_stolen_instructions() {
+    let _serial = install_guard();
+    let page = resume_probe_page();
+    let probe: extern "C" fn() -> u32 = unsafe { std::mem::transmute(page) };
+    assert_eq!(probe(), 110, "baseline");
+
+    // (hook site, bytes stolen): at the entry the jump ends inside the `add`,
+    // which is stolen whole; at the `add` the jump covers exactly that.
+    for (site, stolen) in [(0usize, 7usize), (2, 5)] {
+        let target = unsafe { page.add(site) };
+        let hook = unsafe { MidHook::install(target, noop_handler) }.expect("install");
+        assert_eq!(hook.target(), target.cast_const());
+        assert_eq!(
+            hook.resume_address() as usize - target as usize,
+            stolen,
+            "hook at +{site}"
+        );
+        assert_eq!(probe(), 110, "hooked at +{site}");
+        hook.unhook().expect("unhook");
+    }
+
+    assert_eq!(probe(), 110, "restored");
+    free_page(page);
+}
+
+static RESUME_AT: AtomicUsize = AtomicUsize::new(0);
+
+// Sets eax to 1 and continues at the resume address, skipping the stolen
+// `xor eax, eax` and `add eax, 10`.
+unsafe extern "C" fn skip_to_resume_handler(ctx: *mut HookContext) {
+    let ctx = unsafe { &mut *ctx };
+    let resume = RESUME_AT.load(Ordering::SeqCst);
+    #[cfg(target_arch = "x86_64")]
+    {
+        ctx.rax = 1;
+        ctx.redirect_rip = resume as u64;
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        ctx.eax = 1;
+        ctx.redirect_eip = resume as u32;
+    }
+}
+
+#[test]
+fn redirect_to_resume_address_skips_the_stolen_instructions() {
+    let _serial = install_guard();
+    let page = resume_probe_page();
+    let probe: extern "C" fn() -> u32 = unsafe { std::mem::transmute(page) };
+    assert_eq!(probe(), 110, "baseline");
+
+    let hook = unsafe { MidHook::install(page, skip_to_resume_handler) }.expect("install");
+    RESUME_AT.store(hook.resume_address() as usize, Ordering::SeqCst);
+
+    // Only `add eax, 100` and `ret` still run, on the 1 the handler left:
+    // the stolen instructions would have made it 110.
+    assert_eq!(probe(), 101, "execution must continue right past the patch");
 
     hook.unhook().expect("unhook");
+    assert_eq!(probe(), 110, "restored");
+    free_page(page);
 }
 
 #[test]
 fn install_rejects_null_target() {
-    let err = unsafe { MidHook::install(std::ptr::null(), observe_handler) };
-    assert!(err.is_err(), "null target must be rejected");
+    let result = unsafe { MidHook::install(std::ptr::null(), observe_handler) };
+    assert!(
+        matches!(result, Err(DetourError::InvalidParameter)),
+        "null target must be rejected"
+    );
 }
 
 #[test]
@@ -594,8 +681,22 @@ fn hook_site_a_loop_jumps_back_into_is_refused() {
         std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
     }
 
-    assert!(unsafe { MidHook::install(page, handler) }.is_err());
+    let refused = unsafe { MidHook::install(page, handler) };
+    assert!(matches!(refused, Err(DetourError::InvalidParameter)));
     let count: extern "C" fn() -> u32 = unsafe { std::mem::transmute(page) };
+    assert_eq!(count(), 10);
+
+    // Control: the same loop on the same page, with five bytes the loop does
+    // not jump into in front of it, takes a hook there.
+    let free = unsafe { page.add(0x100) };
+    unsafe {
+        std::ptr::copy_nonoverlapping([0x90u8; 5].as_ptr(), free, 5);
+        std::ptr::copy_nonoverlapping(code.as_ptr(), free.add(5), code.len());
+    }
+    let hook = unsafe { MidHook::install(free, handler) }.expect("a site the loop spares");
+    let count: extern "C" fn() -> u32 = unsafe { std::mem::transmute(free) };
+    assert_eq!(count(), 10);
+    hook.unhook().expect("unhook");
     assert_eq!(count(), 10);
     unsafe { VirtualFree(page.cast(), 0, MEM_RELEASE) };
 }

@@ -227,7 +227,7 @@ mod tests {
         assert_eq!(is_enabled("nope"), None);
 
         let torn = unhook_all();
-        assert!(torn >= 1);
+        assert_eq!(torn, 1);
         assert_eq!(count(), 0);
         assert_eq!(target(), 7, "unhook_all should restore the original");
     }

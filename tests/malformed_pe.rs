@@ -9,8 +9,10 @@
 //! before being fixed run in a child process so a crash is reported as a
 //! failure instead of taking down the test run.
 
+mod common;
+
 use neohook::{DetourError, DetourTransaction, IatHookError, enumerate_exports, get_module_size};
-use std::process::{Command, Stdio};
+use std::time::Duration;
 use windows_sys::Win32::Foundation::HMODULE;
 use windows_sys::Win32::System::Diagnostics::Debug::*;
 use windows_sys::Win32::System::Memory::*;
@@ -27,6 +29,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::IMAGE_NT_HEADERS64 as IMAGE_
 const IMAGE_OPTIONAL_MAGIC: u16 = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
 
 const CHILD_ENV: &str = "NEOHOOK_MALFORMED_PE_CHILD";
+const TIMEOUT: Duration = Duration::from_secs(60);
 const IMAGE_SIZE: usize = 0x2000;
 const NT_OFFSET: usize = 0x80;
 
@@ -39,15 +42,7 @@ fn in_child(test: &str, body: fn()) {
         return;
     }
 
-    let exe = std::env::current_exe().expect("current_exe");
-    let status = Command::new(exe)
-        .args([test, "--exact", "--test-threads=1"])
-        .env(CHILD_ENV, test)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .expect("spawn child test process");
-    assert!(status.success(), "child failed: {status}");
+    common::run_test_in_child(test, CHILD_ENV, test, TIMEOUT, "timeout");
 }
 
 /// A committed, read/write allocation laid out as a valid PE image. Everything

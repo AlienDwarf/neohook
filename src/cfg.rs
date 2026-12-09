@@ -186,6 +186,11 @@ fn detect_enforced() -> bool {
     ok != 0 && (flags & ENABLE_CONTROL_FLOW_GUARD) != 0
 }
 
+/// Lets a test take the shadow-stack path on hardware without CET.
+#[cfg(test)]
+pub(crate) static FORCE_SHADOW_STACKS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// `ProcessUserShadowStackPolicy` selector for `GetProcessMitigationPolicy`.
 const PROCESS_USER_SHADOW_STACK_POLICY: i32 = 15;
 
@@ -198,6 +203,10 @@ const ENABLE_USER_SHADOW_STACK: u32 = 0x0000_0001;
 /// address rewritten on the stack no longer matches it, and the thread is
 /// terminated when it returns.
 pub(crate) fn shadow_stacks_enabled() -> bool {
+    #[cfg(test)]
+    if FORCE_SHADOW_STACKS.load(Ordering::Relaxed) {
+        return true;
+    }
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         let Some(query) = get_mitigation_policy() else {

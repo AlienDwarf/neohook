@@ -12,6 +12,7 @@
 
 use crate::DetourTransaction;
 use std::hint::black_box;
+use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +28,17 @@ const TIMEOUT: Duration = Duration::from_secs(12);
 const ROUNDS: usize = 300;
 const RACE_TIME: Duration = Duration::from_secs(6);
 
+/// Collects everything `pipe` yields on its own thread.
+fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    })
+}
+
 /// Runs `body` in a fresh copy of this test binary and fails if it does not
 /// finish successfully within [`TIMEOUT`].
 fn run_in_child(test_name: &str, body: fn()) {
@@ -38,26 +50,47 @@ fn run_in_child(test_name: &str, body: fn()) {
 
     let exe = std::env::current_exe().expect("current_exe");
     let mut child = Command::new(exe)
-        .args([full_name.as_str(), "--exact", "--test-threads=1"])
+        .args([
+            full_name.as_str(),
+            "--exact",
+            "--test-threads=1",
+            "--nocapture",
+        ])
         .env(CHILD_ENV, &full_name)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("spawn child test process");
+    // Read on threads, so a full pipe never blocks the child.
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
 
     let start = Instant::now();
-    loop {
+    let status = loop {
         if let Some(status) = child.try_wait().expect("wait for child") {
-            assert!(status.success(), "child race failed: {status}");
-            return;
+            break Some(status);
         }
         if start.elapsed() > TIMEOUT {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("transaction deadlocked: child did not finish within {TIMEOUT:?}");
+            break None;
         }
         std::thread::sleep(Duration::from_millis(20));
-    }
+    };
+    let stdout = stdout.join().expect("read child stdout");
+    let stderr = stderr.join().expect("read child stderr");
+    let output = format!("--- child stdout ---\n{stdout}\n--- child stderr ---\n{stderr}");
+
+    let Some(status) = status else {
+        panic!("transaction deadlocked: child did not finish within {TIMEOUT:?}\n{output}");
+    };
+    assert!(status.success(), "child race failed: {status}\n{output}");
+    // A name libtest does not know runs nothing and still exits with 0.
+    assert!(
+        stdout.contains("test result: ok. 1 passed; 0 failed;"),
+        "child did not run exactly the test `{full_name}`\n{output}"
+    );
 }
 
 /// Hooks a scratch function over and over with every other thread suspended,
