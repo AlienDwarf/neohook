@@ -39,7 +39,7 @@
 //!
 //! It marks neohook-owned entry points (trampolines, gateways, export stubs) and
 //! the IAT/EAT/VTable detours as valid call targets through
-//! [`SetProcessValidCallTargets`] - the same mechanism Microsoft Detours uses.
+//! `SetProcessValidCallTargets` - the same mechanism Microsoft Detours uses.
 //! It is wired into the allocator and the table-hook engines automatically, so
 //! callers normally do not touch it. Auto-detection makes the whole layer a
 //! no-op when the process does not enforce CFG, so it is safe to leave on; it is
@@ -137,7 +137,7 @@ static DETECTED: AtomicU8 = AtomicU8::new(0);
 /// * `Some(true)` - always attempt to register call targets (use when detection
 ///   is wrong, or to keep behaviour deterministic in tests).
 /// * `Some(false)` - never register; the whole layer becomes a no-op.
-/// * `None` - return to auto-detection via [`GetProcessMitigationPolicy`].
+/// * `None` - return to auto-detection via `GetProcessMitigationPolicy`.
 pub fn set_enforcement(state: Option<bool>) {
     let v = match state {
         None => 0,

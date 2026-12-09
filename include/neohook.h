@@ -253,7 +253,7 @@ typedef struct Xmm {
  *
  * `redirect_rip` is **0 on entry**. Leave it 0 to continue the original
  * function normally; set it to a code address to redirect control flow there
- * instead (see the [module docs](self#control-flow-redirect)).
+ * instead.
  */
 typedef struct HookContext {
   /**
@@ -290,7 +290,7 @@ typedef struct HookContext {
   /**
    * Control-flow redirect target. `0` (the default) continues the original
    * function; any other value is jumped to after the registers are restored,
-   * skipping the stolen instructions. See the [module docs](self#control-flow-redirect).
+   * skipping the stolen instructions.
    */
   uint64_t redirect_rip;
 } HookContext;
@@ -308,7 +308,7 @@ typedef struct HookContext {
  *
  * `redirect_eip` is **0 on entry**. Leave it 0 to continue the original
  * function normally; set it to a code address to redirect control flow there
- * instead (see the [module docs](self#control-flow-redirect)).
+ * instead.
  */
 typedef struct HookContext {
   /**
@@ -334,7 +334,7 @@ typedef struct HookContext {
   /**
    * Control-flow redirect target. `0` (the default) continues the original
    * function; any other value is jumped to after the registers are restored,
-   * skipping the stolen instructions. See the [module docs](self#control-flow-redirect).
+   * skipping the stolen instructions.
    */
   uint32_t redirect_eip;
 } HookContext;
