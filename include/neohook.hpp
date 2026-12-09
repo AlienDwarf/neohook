@@ -573,21 +573,28 @@ namespace neohook
         }
 
         /**
-         * @brief Queues a redirect-only inline hook in the padding before @p target.
+         * @brief Queues an inline hook in the padding before @p target.
          *
          * Writes the jump to @p detour into the int3 / nop padding in front of
          * the function and a two-byte jump at its entry.
+         *
+         * @return The original function pointer cast to type T.
          */
-        void attach_hotpatch(void *target, const void *detour)
+        template <typename T>
+        T attach_hotpatch(void *target, T detour)
         {
             if (!tx_)
                 throw std::runtime_error("NeoHook: Transaction is no longer valid");
 
-            if (!detours_transaction_attach_hotpatch(tx_, static_cast<uint8_t *>(target),
-                                                     static_cast<const uint8_t *>(detour)))
-            {
+            auto *tramp = detours_transaction_attach_hotpatch(
+                tx_,
+                static_cast<uint8_t *>(target),
+                reinterpret_cast<const uint8_t *>(detour));
+
+            if (!tramp)
                 throw std::runtime_error("NeoHook: Failed to attach hot-patch hook");
-            }
+
+            return reinterpret_cast<T>(tramp);
         }
 
         /**
