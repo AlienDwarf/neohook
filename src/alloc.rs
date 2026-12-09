@@ -84,69 +84,80 @@ impl TrampolineAlloc {
             // (the dominant real-world relocation refusal). Scanning the whole
             // window costs a few extra `VirtualQuery` calls per hook install
             // (sub-millisecond, once per hook) in exchange for optimal placement.
-            let mut candidates: Vec<usize> = Vec::new();
-            let mut current_addr = min_addr;
-            while current_addr < max_addr {
-                let query_result = unsafe {
-                    VirtualQuery(
-                        current_addr as _,
-                        &mut mbi,
-                        std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-                    )
-                };
+            //
+            // Another thread can take a candidate between the query and the
+            // commit. One that took all of them has moved the free regions, so
+            // the window is scanned again; with no candidate at all there is
+            // nothing to wait for.
+            for _ in 0..SCAN_ATTEMPTS {
+                let mut candidates: Vec<usize> = Vec::new();
+                let mut current_addr = min_addr;
+                while current_addr < max_addr {
+                    let query_result = unsafe {
+                        VirtualQuery(
+                            current_addr as _,
+                            &mut mbi,
+                            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                        )
+                    };
 
-                if query_result == 0 {
-                    break;
-                }
-
-                // Is this region free and large enough for our trampoline?
-                if mbi.State == MEM_FREE && mbi.RegionSize >= size {
-                    let region_start = mbi.BaseAddress as usize;
-                    let region_end = region_start.saturating_add(mbi.RegionSize);
-                    if let Some(candidate) = nearest_aligned_candidate(
-                        region_start,
-                        region_end,
-                        target as usize,
-                        size,
-                        min_addr,
-                        max_addr,
-                        alloc_granularity,
-                    ) {
-                        candidates.push(candidate);
+                    if query_result == 0 {
+                        break;
                     }
+
+                    // Is this region free and large enough for our trampoline?
+                    if mbi.State == MEM_FREE && mbi.RegionSize >= size {
+                        let region_start = mbi.BaseAddress as usize;
+                        let region_end = region_start.saturating_add(mbi.RegionSize);
+                        if let Some(candidate) = nearest_aligned_candidate(
+                            region_start,
+                            region_end,
+                            target as usize,
+                            size,
+                            min_addr,
+                            max_addr,
+                            alloc_granularity,
+                        ) {
+                            candidates.push(candidate);
+                        }
+                    }
+
+                    // Advance to the next region.
+                    let next = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+                    if next <= current_addr {
+                        // Prevent overflow / non-progress so we don't loop forever.
+                        break;
+                    }
+                    current_addr = next;
                 }
 
-                // Advance to the next region.
-                let next = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
-                if next <= current_addr {
-                    // Prevent overflow / non-progress so we don't loop forever.
-                    break;
+                // Closest to the target first, so the best placement wins and we only
+                // fall back to a farther region if a nearer candidate loses a race to
+                // another allocator between the query and the commit.
+                let candidates_were_empty = candidates.is_empty();
+                candidates.sort_by_key(|candidate| candidate.abs_diff(target as usize));
+                for candidate in candidates {
+                    let allocated = unsafe {
+                        VirtualAlloc(
+                            candidate as _,
+                            size,
+                            MEM_COMMIT | MEM_RESERVE,
+                            PAGE_EXECUTE_READWRITE,
+                        )
+                    };
+                    if allocated.is_null() {
+                        continue;
+                    }
+                    // Only accept the allocation if it really is inside the window.
+                    let start = allocated as usize;
+                    if start >= min_addr && start.saturating_add(size) <= max_addr {
+                        return Some(allocated as *mut u8);
+                    }
+                    unsafe { VirtualFree(allocated, 0, MEM_RELEASE) };
                 }
-                current_addr = next;
-            }
-
-            // Closest to the target first, so the best placement wins and we only
-            // fall back to a farther region if a nearer candidate loses a race to
-            // another allocator between the query and the commit.
-            candidates.sort_by_key(|candidate| candidate.abs_diff(target as usize));
-            for candidate in candidates {
-                let allocated = unsafe {
-                    VirtualAlloc(
-                        candidate as _,
-                        size,
-                        MEM_COMMIT | MEM_RESERVE,
-                        PAGE_EXECUTE_READWRITE,
-                    )
-                };
-                if allocated.is_null() {
-                    continue;
+                if candidates_were_empty {
+                    return None;
                 }
-                // Only accept the allocation if it really is inside the window.
-                let start = allocated as usize;
-                if start >= min_addr && start.saturating_add(size) <= max_addr {
-                    return Some(allocated as *mut u8);
-                }
-                unsafe { VirtualFree(allocated, 0, MEM_RELEASE) };
             }
 
             None
@@ -158,6 +169,12 @@ impl TrampolineAlloc {
         }
     }
 }
+
+/// How often [`TrampolineAlloc::alloc_nearby`] scans the window around its
+/// target before it gives up. Every further scan means other threads took all
+/// candidates of the one before.
+#[cfg(target_arch = "x86_64")]
+const SCAN_ATTEMPTS: usize = 32;
 
 // Helper function to align an address up to the nearest multiple of `align`
 #[cfg(target_arch = "x86_64")]
@@ -409,6 +426,54 @@ mod tests {
         }
     }
 
+    /// Allocation granularity: the grid `VirtualAlloc` places regions on.
+    #[cfg(target_arch = "x86_64")]
+    const GRANULE: usize = 0x10000;
+
+    /// How far from a target with free neighbours a trampoline may end up.
+    /// The closest placement is one granule away, and the first free region
+    /// of the search window ends 34 granules away (see
+    /// `target_with_free_neighbours`). Sixteen tells the two apart and leaves
+    /// room for a neighbour another thread takes in between.
+    #[cfg(target_arch = "x86_64")]
+    const CLOSE: usize = 16 * GRANULE;
+
+    /// Lays out, in the 36 granules at `base` if they are all free:
+    ///
+    /// ```text
+    /// base            free, the top of whatever is free below
+    /// base +  1 * G   barrier page
+    /// base +  2 * G   free ...
+    /// base + 33 * G   ... up to here
+    /// base + 34 * G   target page
+    /// base + 35 * G   free
+    /// ```
+    ///
+    /// The target has free granules on both sides. The barrier splits the
+    /// free space below it, so that the first free region of the search
+    /// window ends 34 granules under the target instead of next to it.
+    /// Returns `(target, barrier)`, or `None` if the span is not free.
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn target_with_free_neighbours(base: usize) -> Option<(*mut u8, *mut u8)> {
+        unsafe {
+            let span = VirtualAlloc(base as _, 36 * GRANULE, MEM_RESERVE, PAGE_READWRITE);
+            if span.is_null() {
+                return None;
+            }
+            assert_ne!(VirtualFree(span, 0, MEM_RELEASE), 0);
+            let barrier =
+                VirtualAlloc((base + GRANULE) as _, 4096, MEM_RESERVE, PAGE_READWRITE) as *mut u8;
+            let target = VirtualAlloc(
+                (base + 34 * GRANULE) as _,
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            ) as *mut u8;
+            assert!(!barrier.is_null() && !target.is_null(), "span was free");
+            Some((target, barrier))
+        }
+    }
+
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn alloc_nearby_stays_within_rel32_range() {
@@ -418,24 +483,27 @@ mod tests {
             // end up in range.
             let anywhere = VirtualAlloc(ptr::null(), 4096, MEM_RESERVE, PAGE_READWRITE) as usize;
             assert_ne!(anywhere, 0, "probe allocation failed");
-            let mut target = ptr::null_mut();
-            for step in 0..256usize {
-                let base = anywhere + 0x1_0000_0000 + step * 0x10000;
-                target = VirtualAlloc(base as _, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
-                    as *mut u8;
-                if !target.is_null() {
-                    break;
-                }
-            }
-            assert!(!target.is_null(), "target allocation failed");
+            let (target, barrier) = (0..256usize)
+                .find_map(|step| {
+                    target_with_free_neighbours(anywhere + 0x1_0000_0000 + step * GRANULE)
+                })
+                .expect("target allocation failed");
 
             let tramp = TrampolineAlloc::alloc_nearby_trampoline(target, 64)
                 .expect("expected nearby trampoline allocation to succeed");
+            assert_ne!(VirtualFree(barrier as _, 0, MEM_RELEASE), 0);
 
             let distance = (tramp.ptr as usize).abs_diff(target as usize);
             assert!(
                 distance <= i32::MAX as usize,
                 "trampoline too far away: distance={distance}"
+            );
+            // The closest free region wins, not the first one in the window.
+            assert!(
+                distance <= CLOSE,
+                "trampoline {:p} is {distance:#x} bytes from {target:p} although the \
+                 address space next to it is free",
+                tramp.ptr
             );
 
             assert_ne!(VirtualFree(anywhere as _, 0, MEM_RELEASE), 0);
@@ -527,17 +595,13 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     fn alloc_nearby_low_target_stays_within_rel32_range() {
         unsafe {
-            let mut target = ptr::null_mut();
-            for base in (0x10000usize..0x100_0000).step_by(0x10000) {
-                target = VirtualAlloc(base as _, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
-                    as *mut u8;
-                if !target.is_null() {
-                    break;
-                }
-            }
-            assert!(!target.is_null(), "no free page below 16 MB to test with");
+            let (target, barrier) = (GRANULE..0x100_0000)
+                .step_by(GRANULE)
+                .find_map(|base| target_with_free_neighbours(base))
+                .expect("no free span below 16 MB to test with");
 
             let tramp = TrampolineAlloc::alloc_nearby(target, 64);
+            assert_ne!(VirtualFree(barrier as _, 0, MEM_RELEASE), 0);
             let free_ok = VirtualFree(target as _, 0, MEM_RELEASE);
             let tramp = tramp.expect("expected a nearby trampoline");
             let distance = (tramp as usize).abs_diff(target as usize);
@@ -546,6 +610,11 @@ mod tests {
             assert!(
                 distance <= i32::MAX as usize,
                 "trampoline {tramp:p} too far from low target {target:p}"
+            );
+            assert!(
+                distance <= CLOSE,
+                "trampoline {tramp:p} is {distance:#x} bytes from {target:p} although the \
+                 address space next to it is free"
             );
         }
     }
