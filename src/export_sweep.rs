@@ -10,7 +10,9 @@
 //!
 //! It is deliberately read-only: it never installs a jump into a live OS
 //! function (that would redirect callers inside the test process and crash it)
-//! and never executes the relocated bytes. The end-to-end "execute the
+//! and never executes the relocated bytes. Instead every relocation is decoded
+//! again and its branch targets and RIP-relative operands are compared with
+//! the prologue it was made from. The end-to-end "execute the
 //! trampoline + verify exact byte restore" guarantee is covered separately by
 //! the curated `tests/export_roundtrip.rs` integration test against functions
 //! that are safe to call.
@@ -26,7 +28,7 @@
 //! the vast majority of executable prologues must relocate cleanly.
 
 use crate::code::detour_code_from_pointer;
-use crate::disasm::Disassembler;
+use crate::disasm::{Disassembler, reloc_check};
 use crate::introspect::enumerate_exports;
 use crate::module::get_module_handle;
 
@@ -154,6 +156,9 @@ enum RelocResult {
     Refused(String),
     /// A broken encoder invariant - a real bug, hard-failed by the caller.
     Internal(String),
+    /// The relocated bytes no longer do what the prologue did - a real bug,
+    /// hard-failed by the caller.
+    Mismatch(String),
     Panic,
 }
 
@@ -163,9 +168,14 @@ fn try_relocate(code: *const u8, tramp: *mut u8, stolen_len: usize) -> RelocResu
     match catch_unwind(AssertUnwindSafe(|| unsafe {
         Disassembler::relocate(code, tramp, stolen_len)
     })) {
-        Ok(Ok(mapping)) => RelocResult::Ok {
-            written_len: mapping.written_len,
-        },
+        Ok(Ok(mapping)) => {
+            match unsafe { reloc_check::verify(code, stolen_len, tramp, &mapping) } {
+                Ok(()) => RelocResult::Ok {
+                    written_len: mapping.written_len,
+                },
+                Err(err) => RelocResult::Mismatch(err),
+            }
+        }
         Ok(Err(err)) if err.contains("Internal relocation error") => RelocResult::Internal(err),
         Ok(Err(err)) => RelocResult::Refused(err),
         Err(_) => RelocResult::Panic,
@@ -238,7 +248,18 @@ fn sweep_module(name: &str, tramp: *mut u8, stats: &mut Stats) {
 
         // Stage 2: relocate the stolen prologue into the shared per-module
         // trampoline, the same call the real inline hook makes.
-        let mut result = try_relocate(code, tramp, stolen_len);
+        //
+        // An export that is a thunk into another module resolves to code that
+        // can lie more than 2 GB from this module's trampoline. A real hook
+        // never has its trampoline out of rel32 reach, so such a prologue goes
+        // straight to the retry below.
+        let shared_in_reach =
+            cfg!(target_arch = "x86") || (tramp as usize).abs_diff(code as usize) < 0x7FF0_0000;
+        let mut result = if shared_in_reach {
+            try_relocate(code, tramp, stolen_len)
+        } else {
+            RelocResult::Refused("shared trampoline out of reach".to_string())
+        };
 
         // The shared trampoline sits near the module base, which can be farther
         // from a given export than a real hook's per-target trampoline would be.
@@ -274,6 +295,13 @@ fn sweep_module(name: &str, tramp: *mut u8, stats: &mut Stats) {
                 stats.crashes.push(format!(
                     "{}: internal relocator invariant violated: {err} (stolen={stolen_len}, \
                      bytes={:02X?})",
+                    label(),
+                    first_bytes(code, stolen_len)
+                ));
+            }
+            RelocResult::Mismatch(err) => {
+                stats.crashes.push(format!(
+                    "{}: relocation changed the code: {err} (stolen={stolen_len}, bytes={:02X?})",
                     label(),
                     first_bytes(code, stolen_len)
                 ));
@@ -382,10 +410,15 @@ fn relocation_sweep_over_system_exports() {
     // Hard gate 2: coverage floor. A correct relocator handles the overwhelming
     // majority of real prologues; graceful refusals are a small minority. A
     // regression that broke relocation broadly would crater this ratio.
+    //
+    // Observed on Windows 11 26300: 12734 of 12734 on x86_64 and 12770 of
+    // 12772 on x86 (two data exports that decode as `loopne`). The floor leaves
+    // room for some 250 refusals on another Windows build.
     let ratio = stats.relocated as f64 / stats.swept as f64;
+    eprintln!("  success ratio: {ratio:.5}");
     assert!(
-        ratio >= 0.80,
-        "relocation success ratio {:.3} below floor 0.80 ({} / {} prologues) - \
+        ratio >= 0.98,
+        "relocation success ratio {:.3} below floor 0.98 ({} / {} prologues) - \
          relocator may have regressed",
         ratio,
         stats.relocated,

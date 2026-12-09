@@ -5,7 +5,7 @@
 
 //! Integration tests for VEH (hardware-breakpoint) hooking.
 
-use neohook::VehHook;
+use neohook::{VehHook, VehHookError};
 use std::sync::mpsc;
 
 #[inline(never)]
@@ -100,6 +100,8 @@ fn veh_hook_covers_threads_that_exist_at_install_time() {
 
 #[test]
 fn veh_hook_rejects_null_pointers() {
-    assert!(unsafe { VehHook::install(std::ptr::null(), detour_ptr()) }.is_err());
-    assert!(unsafe { VehHook::install(target_ptr(), std::ptr::null()) }.is_err());
+    let null_target = unsafe { VehHook::install(std::ptr::null(), detour_ptr()) };
+    assert!(matches!(null_target, Err(VehHookError::InvalidParameter)));
+    let null_detour = unsafe { VehHook::install(target_ptr(), std::ptr::null()) };
+    assert!(matches!(null_detour, Err(VehHookError::InvalidParameter)));
 }

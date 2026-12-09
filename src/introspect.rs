@@ -439,8 +439,17 @@ mod tests {
         let mut stack_value = 0u32;
         let fake = (&mut stack_value as *mut u32).cast::<core::ffi::c_void>() as HMODULE;
 
-        assert!(unsafe { enumerate_exports(fake) }.is_err());
-        assert!(unsafe { enumerate_imports(fake) }.is_err());
+        // A zeroed `u32` has no `MZ` signature.
+        let exports = unsafe { enumerate_exports(fake) };
+        assert!(
+            matches!(exports, Err(PeError::InvalidDosHeader)),
+            "{exports:?}"
+        );
+        let imports = unsafe { enumerate_imports(fake) };
+        assert!(
+            matches!(imports, Err(PeError::InvalidDosHeader)),
+            "{imports:?}"
+        );
         assert!(get_entry_point(fake).is_none());
     }
 }

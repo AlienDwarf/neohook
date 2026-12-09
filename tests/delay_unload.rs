@@ -10,9 +10,10 @@
 //! Each scenario runs in a child process: it needs a process in which
 //! `winmm.dll` was never loaded, and the buggy path writes into foreign memory.
 
+mod common;
+
 use neohook::DelayHook;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use windows_sys::Win32::Foundation::FreeLibrary;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Memory::{
@@ -132,28 +133,7 @@ fn run_in_child(name: &str, body: fn()) {
         return;
     }
 
-    let exe = std::env::current_exe().expect("current_exe");
-    let mut child = Command::new(exe)
-        .args([name, "--exact", "--test-threads=1"])
-        .env(CHILD_ENV, "1")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn child test process");
-
-    let start = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().expect("wait for child") {
-            assert!(status.success(), "child failed: {status}");
-            return;
-        }
-        if start.elapsed() > TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("child did not finish within {TIMEOUT:?}");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    common::run_test_in_child(name, CHILD_ENV, "1", TIMEOUT, "timeout");
 }
 
 #[test]

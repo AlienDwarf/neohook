@@ -8,7 +8,7 @@
 
 use neohook::VehHook;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 #[inline(never)]
@@ -27,14 +27,20 @@ fn veh_unhook_while_threads_call_target_does_not_crash() {
     let d = race_detour as *const () as *const u8;
 
     let stop = Arc::new(AtomicBool::new(false));
+    // How often a worker's call ran the detour.
+    let hooked = Arc::new(AtomicUsize::new(0));
     let workers: Vec<_> = (0..8)
         .map(|_| {
             let stop = Arc::clone(&stop);
+            let hooked = Arc::clone(&hooked);
             std::thread::spawn(move || {
                 let f = std::hint::black_box(race_target as Fn);
                 while !stop.load(Ordering::Relaxed) {
                     let r = f(std::hint::black_box(1));
                     assert!(r == 2 || r == 101, "unexpected result {r}");
+                    if r == 101 {
+                        hooked.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             })
         })
@@ -52,5 +58,9 @@ fn veh_unhook_while_threads_call_target_does_not_crash() {
     for w in workers {
         w.join().unwrap();
     }
+    assert!(
+        hooked.load(Ordering::Relaxed) > 0,
+        "no worker ever ran the detour, so nothing raced the unhook"
+    );
     assert_eq!(f(1), 2, "original must be restored after the last unhook");
 }

@@ -12,7 +12,7 @@
 //! A counting global allocator checks, on every heap operation made by the
 //! committing thread, whether a parked witness thread is currently suspended.
 
-use neohook::DetourTransaction;
+use neohook::{DetourError, DetourTransaction, HookKind};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
@@ -168,7 +168,19 @@ fn failed_commit_rolls_back_without_touching_the_heap() {
     });
 
     let result = result.expect("commit ran");
-    assert!(result.is_err(), "patching a decommitted page must fail");
+    // Index 1: the hook on the real target was installed before the failure.
+    let error = result.expect_err("patching a decommitted page must fail");
+    assert!(
+        matches!(
+            error,
+            DetourError::CommitFailed {
+                index: 1,
+                kind: HookKind::Inline,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
     assert_eq!(
         commit_target(1),
         8,

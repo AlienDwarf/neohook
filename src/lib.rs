@@ -686,9 +686,18 @@ mod tests {
             "expected a trace line for the call, got {lines:?}"
         );
 
-        crate::trace::clear_sink();
+        // The detour forwards the result, so the value alone cannot show the
+        // unhook. With the sink still installed, an unhooked call leaves no
+        // record.
         drop(hooks);
+        TRACE_LINES.lock().unwrap().clear();
         assert_eq!(target(6, 7), 42, "original restored after unhook");
+        let lines = TRACE_LINES.lock().unwrap().clone();
+        crate::trace::clear_sink();
+        assert!(
+            lines.is_empty(),
+            "the call was still traced after the unhook: {lines:?}"
+        );
     }
 
     #[inline(never)]
@@ -734,8 +743,17 @@ mod tests {
             "x86_64 should capture the Win64 argument registers"
         );
 
-        crate::trace::clear_sink();
+        // The hook never changed the result, so the value alone cannot show
+        // the unhook. With the sink still installed, an unhooked call leaves
+        // no record.
         hook.unhook().expect("unhook");
+        TRACE_LINES.lock().unwrap().clear();
         assert_eq!(target(0x10, 0x20), 0x30, "original restored after unhook");
+        let lines = TRACE_LINES.lock().unwrap().clone();
+        crate::trace::clear_sink();
+        assert!(
+            lines.is_empty(),
+            "the call was still traced after the unhook: {lines:?}"
+        );
     }
 }

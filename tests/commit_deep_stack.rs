@@ -20,10 +20,11 @@
 //! The scenario runs in a child process so that fault is reported as a test
 //! failure instead of taking the test runner down with it.
 
+mod common;
+
 use neohook::{DetourError, DetourTransaction};
 use std::arch::naked_asm;
 use std::hint::black_box;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -193,26 +194,5 @@ fn install_redirects_a_return_address_below_a_deep_call_chain() {
         return;
     }
 
-    let exe = std::env::current_exe().expect("current_exe");
-    let mut child = Command::new(exe)
-        .args([TEST_NAME, "--exact", "--test-threads=1"])
-        .env(CHILD_ENV, "1")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn child test process");
-
-    let start = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().expect("wait for child") {
-            assert!(status.success(), "child scenario failed: {status}");
-            return;
-        }
-        if start.elapsed() > TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("child did not finish within {TIMEOUT:?}");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    common::run_test_in_child(TEST_NAME, CHILD_ENV, "1", TIMEOUT, "timeout");
 }

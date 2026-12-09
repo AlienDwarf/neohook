@@ -128,8 +128,8 @@ fn attach_eat_rejects_missing_export() {
         get_tick_count_detour as *const u8,
     );
     assert!(
-        result.is_err(),
-        "missing export should be rejected at attach time"
+        matches!(result, Err(DetourError::Eat(EatHookError::TargetNotFound))),
+        "missing export should be rejected at attach time: {result:?}"
     );
 }
 
@@ -140,7 +140,10 @@ fn attach_eat_rejects_invalid_module() {
 
     let mut tx = TransactionCore::begin();
     let result = tx.attach_eat(fake, "GetTickCount", get_tick_count_detour as *const u8);
-    assert!(result.is_err(), "invalid module should be rejected");
+    assert!(
+        matches!(result, Err(DetourError::Eat(EatHookError::InvalidPeImage))),
+        "invalid module should be rejected: {result:?}"
+    );
 }
 
 #[test]
@@ -148,7 +151,10 @@ fn attach_eat_rejects_null_detour() {
     let module = kernel32();
     let mut tx = TransactionCore::begin();
     let result = tx.attach_eat(module, "GetTickCount", std::ptr::null());
-    assert!(result.is_err(), "null detour should be rejected");
+    assert!(
+        matches!(result, Err(DetourError::InvalidParameter)),
+        "null detour should be rejected: {result:?}"
+    );
 }
 
 #[test]

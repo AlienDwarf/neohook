@@ -10,7 +10,7 @@
 //! cloned VTables, the difference between shared and per-instance semantics, and
 //! committing several hooks in a single transaction.
 
-use neohook::{DetourError, DetourTransaction, Hook};
+use neohook::{DetourError, DetourTransaction, Hook, VTableHookError, VtableInstanceHook};
 use std::ptr;
 
 #[repr(C)]
@@ -304,4 +304,95 @@ fn multiple_vtable_hooks_in_one_transaction() {
         10
     );
     assert_eq!(unsafe { call_slot(obj.vptr, 0) }, 20);
+}
+
+// ---------------------------------------------------------------------------
+// VtableInstanceHook::install, without a transaction
+// ---------------------------------------------------------------------------
+
+#[test]
+fn direct_instance_hook_redirects_one_object_only() {
+    let mut vtable = [slot0 as *mut u8, slot1 as *mut u8];
+    let table = vtable.as_mut_ptr() as *mut u8;
+    let mut hooked = DemoObject { vptr: table };
+    let untouched = DemoObject { vptr: table };
+
+    let hook = unsafe {
+        VtableInstanceHook::install(&mut hooked.vptr as *mut *mut u8, 2, 1, detour as *const u8)
+    }
+    .expect("install should succeed");
+
+    assert!(hook.is_enabled());
+    assert_eq!(hook.original_ptr(), slot1 as *const u8);
+    let original: extern "system" fn() -> i32 = unsafe { std::mem::transmute(hook.original_ptr()) };
+    assert_eq!(original(), 20);
+
+    // The hooked object dispatches through a clone with one slot replaced.
+    assert_ne!(hooked.vptr, table);
+    assert_eq!(unsafe { call_slot(hooked.vptr, 0) }, 10);
+    assert_eq!(unsafe { call_slot(hooked.vptr, 1) }, 99);
+
+    // The second object of the class and the shared table are unaffected.
+    assert_eq!(untouched.vptr, table);
+    assert_eq!(unsafe { call_slot(untouched.vptr, 1) }, 20);
+    assert_eq!(vtable, [slot0 as *mut u8, slot1 as *mut u8]);
+
+    hook.unhook().expect("unhook should succeed");
+    assert_eq!(hooked.vptr, table);
+    assert_eq!(unsafe { call_slot(hooked.vptr, 1) }, 20);
+}
+
+#[test]
+fn direct_instance_hook_is_removed_on_drop() {
+    let mut vtable = [slot0 as *mut u8];
+    let table = vtable.as_mut_ptr() as *mut u8;
+    let mut obj = DemoObject { vptr: table };
+
+    let hook = unsafe {
+        VtableInstanceHook::install(&mut obj.vptr as *mut *mut u8, 1, 0, detour as *const u8)
+    }
+    .expect("install should succeed");
+    assert_eq!(unsafe { call_slot(obj.vptr, 0) }, 99);
+
+    drop(hook);
+    assert_eq!(obj.vptr, table);
+    assert_eq!(unsafe { call_slot(obj.vptr, 0) }, 10);
+}
+
+#[test]
+fn direct_instance_hook_rejects_invalid_arguments() {
+    let mut vtable = [slot0 as *mut u8, slot1 as *mut u8];
+    let table = vtable.as_mut_ptr() as *mut u8;
+    let mut obj = DemoObject { vptr: table };
+    let vptr = &mut obj.vptr as *mut *mut u8;
+
+    // null object
+    assert!(matches!(
+        unsafe { VtableInstanceHook::install(ptr::null_mut(), 2, 0, detour as *const u8) },
+        Err(VTableHookError::InvalidParameter)
+    ));
+    // null detour
+    assert!(matches!(
+        unsafe { VtableInstanceHook::install(vptr, 2, 0, ptr::null()) },
+        Err(VTableHookError::InvalidParameter)
+    ));
+    // vtable_len == 0
+    assert!(matches!(
+        unsafe { VtableInstanceHook::install(vptr, 0, 0, detour as *const u8) },
+        Err(VTableHookError::InvalidParameter)
+    ));
+    // index out of range (index == vtable_len)
+    assert!(matches!(
+        unsafe { VtableInstanceHook::install(vptr, 2, 2, detour as *const u8) },
+        Err(VTableHookError::InvalidParameter)
+    ));
+
+    // Nothing was redirected, and no rejected call left the object claimed.
+    assert_eq!(obj.vptr, table);
+    assert_eq!(vtable, [slot0 as *mut u8, slot1 as *mut u8]);
+    let hook = unsafe { VtableInstanceHook::install(vptr, 2, 1, detour as *const u8) }
+        .expect("a valid install still succeeds");
+    assert_eq!(unsafe { call_slot(obj.vptr, 1) }, 99);
+    drop(hook);
+    assert_eq!(obj.vptr, table);
 }

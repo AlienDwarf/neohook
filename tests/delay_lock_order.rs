@@ -10,10 +10,11 @@
 //! The race runs in a child process so a deadlock is reported as a failure
 //! instead of hanging the test run.
 
+mod common;
+
 use neohook::{DelayHook, DetourTransaction};
 use std::hint::black_box;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
 
 const CHILD_ENV: &str = "NEOHOOK_DELAY_LOCK_ORDER_CHILD";
@@ -65,30 +66,11 @@ fn register_does_not_wait_for_an_open_transaction() {
         return;
     }
 
-    let exe = std::env::current_exe().expect("current_exe");
-    let mut child = Command::new(exe)
-        .args([
-            "register_does_not_wait_for_an_open_transaction",
-            "--exact",
-            "--test-threads=1",
-        ])
-        .env(CHILD_ENV, "1")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn child test process");
-
-    let start = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait().expect("wait for child") {
-            assert!(status.success(), "child failed: {status}");
-            return;
-        }
-        if start.elapsed() > TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("deadlock: child did not finish within {TIMEOUT:?}");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    common::run_test_in_child(
+        "register_does_not_wait_for_an_open_transaction",
+        CHILD_ENV,
+        "1",
+        TIMEOUT,
+        "deadlock",
+    );
 }

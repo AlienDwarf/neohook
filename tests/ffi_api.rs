@@ -100,12 +100,24 @@ fn ffi_get_original_ptr_returns_null_for_out_of_bounds_index() {
     let tx = detours_transaction_begin();
     assert!(!tx.is_null());
     unsafe {
+        let tramp =
+            detours_transaction_attach(tx, target_func as *mut u8, detour_func as *const u8);
+        assert!(!tramp.is_null());
         let handle = detours_transaction_commit(tx);
         assert!(!handle.is_null());
+        assert_eq!(detours_handle_len(handle), 1);
+        assert_eq!(target_func(1), 101);
 
+        // The last valid index, the first one past it, and a far one.
+        assert_eq!(
+            detours_handle_get_original_ptr(handle, 0),
+            tramp.cast_const()
+        );
+        assert!(detours_handle_get_original_ptr(handle, 1).is_null());
         assert!(detours_handle_get_original_ptr(handle, 99).is_null());
 
         assert_eq!(detours_handle_unhook_and_free(handle), 1);
+        assert_eq!(target_func(1), 2);
     }
 }
 
@@ -151,7 +163,18 @@ fn ffi_abort_consumes_transaction() {
     let tx = detours_transaction_begin();
     assert!(!tx.is_null());
     unsafe {
+        let entry = std::slice::from_raw_parts(target_func as *const u8, 16);
+        let before = entry.to_vec();
+
+        let tramp =
+            detours_transaction_attach(tx, target_func as *mut u8, detour_func as *const u8);
+        assert!(!tramp.is_null());
         assert_eq!(detours_transaction_abort(tx), 1);
+
+        // The queued hook was dropped, not installed.
+        assert_eq!(entry, before.as_slice());
+        assert_eq!(target_func(1), 2);
+
         assert_eq!(detours_transaction_abort(ptr::null_mut()), 0);
     }
 }
@@ -304,9 +327,54 @@ fn ffi_vtable_instance_attach_happy_path_and_restore() {
     }
 }
 
+/// Whether the process runs with Control Flow Guard, asked of the system.
+fn process_enforces_cfg() -> bool {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessMitigationPolicy, ProcessControlFlowGuardPolicy,
+    };
+    // PROCESS_MITIGATION_CONTROL_FLOW_GUARD_POLICY: bit 0 is
+    // EnableControlFlowGuard.
+    let mut flags = 0u32;
+    let ok = unsafe {
+        GetProcessMitigationPolicy(
+            GetCurrentProcess(),
+            ProcessControlFlowGuardPolicy,
+            (&mut flags as *mut u32).cast(),
+            std::mem::size_of::<u32>(),
+        )
+    };
+    ok != 0 && flags & 1 != 0
+}
+
+/// Whether the system accepts `entry` as a valid call target within its page.
+fn system_accepts_call_target(entry: *const u8) -> bool {
+    use windows_sys::Win32::System::Memory::{CFG_CALL_TARGET_INFO, SetProcessValidCallTargets};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const CFG_CALL_TARGET_VALID: usize = 1;
+    let page = entry as usize & !0xFFF;
+    let mut info = CFG_CALL_TARGET_INFO {
+        Offset: entry as usize - page,
+        Flags: CFG_CALL_TARGET_VALID,
+    };
+    unsafe { SetProcessValidCallTargets(GetCurrentProcess(), page as _, 4096, 1, &mut info) != 0 }
+}
+
 #[test]
 fn cfg_ffi_enforcement_override_and_register() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, VirtualAlloc, VirtualFree,
+    };
     unsafe {
+        // An executable page of our own, as a stub would be.
+        let page = VirtualAlloc(
+            ptr::null(),
+            4096,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_EXECUTE_READ,
+        ) as *mut u8;
+        assert!(!page.is_null());
+        let accepted = system_accepts_call_target(page);
+
         // mode 0 forces handling off -> is_enforced reports 0 and registration is
         // skipped (returns 0); mode 1 forces it on.
         detours_cfg_set_enforcement(0);
@@ -316,14 +384,34 @@ fn cfg_ffi_enforcement_override_and_register() {
             0,
             "registration must be skipped while forced off"
         );
+        assert_eq!(detours_cfg_register_valid_target(page), 0);
 
         detours_cfg_set_enforcement(1);
         assert_eq!(detours_cfg_is_enforced(), 1);
 
         // Null entry is rejected regardless of enforcement.
         assert_eq!(detours_cfg_register_valid_target(ptr::null()), 0);
+        // Forced on, the result is the system's answer for the page. A
+        // process without CFG is refused; what a process with CFG gets is
+        // checked in tests/cfg.rs (`a_registered_target_is_callable`).
+        let enforced = process_enforces_cfg();
+        if !enforced {
+            assert_eq!(
+                detours_cfg_register_valid_target(page),
+                i32::from(accepted),
+                "forced on, the result is the system's"
+            );
+        }
 
-        // Restore auto-detection (mode < 0) for any later test in this binary.
+        // Auto-detection (mode < 0) follows the mitigation policy of the
+        // process, and registers only under CFG. This also restores it for any
+        // later test in this binary.
         detours_cfg_set_enforcement(-1);
+        assert_eq!(detours_cfg_is_enforced(), i32::from(enforced));
+        if !enforced {
+            assert_eq!(detours_cfg_register_valid_target(page), 0);
+        }
+
+        assert_ne!(VirtualFree(page.cast(), 0, MEM_RELEASE), 0);
     }
 }

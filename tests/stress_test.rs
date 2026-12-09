@@ -1,9 +1,13 @@
 // Copyright (c) 2026 NeoHook Authors
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-#![cfg(all(windows, target_arch = "x86_64"))]
+#![cfg(windows)]
+
+//! `real_redirection_safety` and its helpers are x64-only: they need a
+//! detour more than 2 GB away and use x64 assembly.
 
 use neohook::DetourTransaction;
+#[cfg(target_arch = "x86_64")]
 use std::arch::naked_asm;
 use std::sync::{
     Arc, Barrier,
@@ -11,6 +15,7 @@ use std::sync::{
 };
 use std::thread;
 use std::time::Duration;
+#[cfg(target_arch = "x86_64")]
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
 };
@@ -113,10 +118,12 @@ fn multithreaded_hook_stability() {
     );
 }
 
+#[cfg(target_arch = "x86_64")]
 struct ExecStub {
     ptr: *mut u8,
 }
 
+#[cfg(target_arch = "x86_64")]
 impl Drop for ExecStub {
     fn drop(&mut self) {
         unsafe {
@@ -128,6 +135,7 @@ impl Drop for ExecStub {
 }
 
 /// Allocate an executable stub containing just `ret`, far enough away to force Absolute14.
+#[cfg(target_arch = "x86_64")]
 fn alloc_far_ret_stub(target: *const u8) -> ExecStub {
     const SIZE: usize = 0x1000;
 
@@ -171,11 +179,13 @@ fn alloc_far_ret_stub(target: *const u8) -> ExecStub {
     panic!("could not allocate far detour stub (> 2GB away)");
 }
 
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 unsafe extern "C" fn helper_spin_raw(_lock: *const AtomicBool) {
     naked_asm!("2:", "cmp byte ptr [rcx], 1", "je 2b", "ret",);
 }
 
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 unsafe extern "C" fn rip_target_raw(_lock: *const AtomicBool, _counter: *const AtomicUsize) {
     naked_asm!(
@@ -187,6 +197,7 @@ unsafe extern "C" fn rip_target_raw(_lock: *const AtomicBool, _counter: *const A
     );
 }
 
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 unsafe extern "C" fn stack_target_raw(_lock: *const AtomicBool, _counter: *const AtomicUsize) {
     naked_asm!(
@@ -201,6 +212,7 @@ unsafe extern "C" fn stack_target_raw(_lock: *const AtomicBool, _counter: *const
     );
 }
 
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn real_redirection_safety() {
     let rip_lock = Arc::new(AtomicBool::new(true));

@@ -10,12 +10,15 @@
 //! The scenario runs in a child process, since the stale write can also land in
 //! freed memory and crash.
 
+mod common;
+
 use neohook::DetourTransaction;
 use std::hint::black_box;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 const CHILD_ENV: &str = "NEOHOOK_CHAINED_UNHOOK_ORDER_CHILD";
+const TIMEOUT: Duration = Duration::from_secs(60);
 
 static ORIG_A: AtomicUsize = AtomicUsize::new(0);
 static ORIG_B: AtomicUsize = AtomicUsize::new(0);
@@ -103,22 +106,11 @@ fn unhooking_a_chained_hook_after_its_base_leaves_other_hooks_intact() {
         return;
     }
 
-    let exe = std::env::current_exe().expect("current_exe");
-    let output = Command::new(exe)
-        .args([
-            "unhooking_a_chained_hook_after_its_base_leaves_other_hooks_intact",
-            "--exact",
-            "--test-threads=1",
-            "--nocapture",
-        ])
-        .env(CHILD_ENV, "1")
-        .stdin(Stdio::null())
-        .output()
-        .expect("run child test process");
-    assert!(
-        output.status.success(),
-        "child failed: {}\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
+    common::run_test_in_child(
+        "unhooking_a_chained_hook_after_its_base_leaves_other_hooks_intact",
+        CHILD_ENV,
+        "1",
+        TIMEOUT,
+        "timeout",
     );
 }

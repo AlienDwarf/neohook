@@ -86,12 +86,24 @@ fn ffi_get_original_ptr_returns_null_for_out_of_bounds_index() {
     let tx = detours_transaction_begin();
     assert!(!tx.is_null());
     unsafe {
+        let tramp =
+            detours_transaction_attach(tx, target_func as *mut u8, detour_func as *const u8);
+        assert!(!tramp.is_null());
         let handle = detours_transaction_commit(tx);
         assert!(!handle.is_null());
+        assert_eq!(detours_handle_len(handle), 1);
+        assert_eq!(target_func(1), 101);
 
+        // The last valid index, the first one past it, and a far one.
+        assert_eq!(
+            detours_handle_get_original_ptr(handle, 0),
+            tramp.cast_const()
+        );
+        assert!(detours_handle_get_original_ptr(handle, 1).is_null());
         assert!(detours_handle_get_original_ptr(handle, 99).is_null());
 
         assert_eq!(detours_handle_unhook_and_free(handle), 1);
+        assert_eq!(target_func(1), 2);
     }
 }
 #[inline(never)]
