@@ -202,6 +202,53 @@ impl<'a> DetourTransaction<'a> {
             .attach(target as *mut u8, detour)
     }
 
+    /// Queues a redirect-only inline hook: a jump to `detour` over the entry of
+    /// `target`, without a trampoline.
+    ///
+    /// For detours that never call the original. The committed hook reports
+    /// `has_original() == false`. See [`TransactionCore::attach_patch`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(DetourError::NotStarted)` if the transaction has already
+    /// been committed or aborted.
+    ///
+    /// Returns `Err(DetourError::InvalidParameter)` if the target cannot hold
+    /// the jump or is already hooked.
+    pub fn attach_patch(&mut self, target: *mut u8, detour: *const u8) -> Result<(), DetourError> {
+        self.inner
+            .as_mut()
+            .ok_or(DetourError::NotStarted)?
+            .attach_patch(target, detour)
+    }
+
+    /// Queues an inline hook that writes the jump to `detour` into the
+    /// padding in front of `target` and only a two-byte jump at its entry.
+    ///
+    /// Returns a trampoline pointer that can be used to call the original
+    /// function. See [`TransactionCore::attach_hotpatch`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(DetourError::NotStarted)` if the transaction has already
+    /// been committed or aborted.
+    ///
+    /// Returns `Err(DetourError::InvalidParameter)` if the function is not
+    /// preceded by enough `int3` / `nop` padding or is already hooked.
+    ///
+    /// Returns `Err(DetourError::AllocationFailed)` or
+    /// `Err(DetourError::RelocationFailed)` if the trampoline cannot be built.
+    pub fn attach_hotpatch(
+        &mut self,
+        target: *mut u8,
+        detour: *const u8,
+    ) -> Result<*mut u8, DetourError> {
+        self.inner
+            .as_mut()
+            .ok_or(DetourError::NotStarted)?
+            .attach_hotpatch(target, detour)
+    }
+
     /// Registers an IAT hook to be installed when the transaction is committed.
     ///
     ///
@@ -450,6 +497,63 @@ pub unsafe extern "C" fn detours_transaction_attach(
     })
 }
 
+/// Attaches a redirect-only inline detour: a jump to `detour` over the entry
+/// of `target`, without a trampoline. The original cannot be called, and
+/// `detours_handle_get_original_ptr()` returns null for this hook.
+///
+/// Returns `1` on success and `0` on failure.
+///
+/// # Safety
+/// `tx` must be a valid transaction pointer previously returned by
+/// `detours_transaction_begin()`.
+/// `target` and `detour` must be valid pointers to the target function and
+/// detour function, respectively.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn detours_transaction_attach_patch(
+    tx: *mut DetourTransaction<'static>,
+    target: *mut u8,
+    detour: *const u8,
+) -> i32 {
+    ffi_guard(0, || {
+        if tx.is_null() {
+            return 0;
+        }
+        let tx_ref = unsafe { &mut *tx };
+
+        tx_ref.attach_patch(target, detour).map(|_| 1).unwrap_or(0)
+    })
+}
+
+/// Attaches an inline detour that writes the jump to `detour` into the
+/// `int3` / `nop` padding in front of `target` and a two-byte jump at its
+/// entry. Fails if the function is not preceded by enough padding.
+///
+/// Returns the trampoline pointer for the original function on success, or
+/// null on failure.
+///
+/// # Safety
+/// `tx` must be a valid transaction pointer previously returned by
+/// `detours_transaction_begin()`.
+/// `target` and `detour` must be valid pointers to the target function and
+/// detour function, respectively.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn detours_transaction_attach_hotpatch(
+    tx: *mut DetourTransaction<'static>,
+    target: *mut u8,
+    detour: *const u8,
+) -> *mut u8 {
+    ffi_guard(std::ptr::null_mut(), || {
+        if tx.is_null() {
+            return std::ptr::null_mut();
+        }
+        let tx_ref = unsafe { &mut *tx };
+
+        tx_ref
+            .attach_hotpatch(target, detour)
+            .unwrap_or(std::ptr::null_mut())
+    })
+}
+
 /// Queues a single hook from an opaque hook handle to be detached when the
 /// transaction commits.
 ///
@@ -582,6 +686,9 @@ pub unsafe extern "C" fn detours_handle_len(handle: *mut c_void) -> usize {
 ///
 /// For inline hooks, this is the trampoline entry managed by NeoHook.
 /// For IAT hooks, this is the original imported function pointer.
+///
+/// Returns null for a redirect-only inline hook
+/// (`detours_transaction_attach_patch()`), which has no trampoline.
 ///
 /// Returns null if `handle` is null, if `idx` is out of bounds or if the hook
 /// at `idx` was detached.
