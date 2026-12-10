@@ -4,29 +4,32 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Called by release.yml so a tag is tested exactly like main.
+  workflow_call:
 
 permissions: read-all
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   test:
     runs-on: windows-latest
+    timeout-minutes: 30
     strategy:
       matrix:
         target: [x86_64-pc-windows-msvc, i686-pc-windows-msvc]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup MSVC developer command prompt
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
-      - name: Install x86 target
+      - name: Install target
         run: |
           rustup toolchain install stable --profile minimal
           rustup target add ${{ matrix.target }}
@@ -43,13 +46,13 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Linting
-        run: cargo clippy --target ${{ matrix.target }} --all-targets --all-features -- -D warnings
+        run: cargo clippy --target ${{ matrix.target }} --all-targets --all-features --locked -- -D warnings
 
       - name: Test
-        run: cargo test --target ${{ matrix.target }} --all-features -- --test-threads=1
+        run: cargo test --target ${{ matrix.target }} --all-features --locked -- --test-threads=1
 
       - name: Build release
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --target ${{ matrix.target }} --locked
 
       - name: Verify the generated C header is up to date
         if: matrix.target == 'x86_64-pc-windows-msvc'
@@ -70,13 +73,16 @@ jobs:
         run: .\examples\build.ps1 -Target ${{ matrix.target }} -Run
 
       - name: Build docs
-        run: cargo doc --no-deps --target ${{ matrix.target }}
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --locked --target ${{ matrix.target }}
 
   msrv:
     name: Minimum supported Rust version
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Read `rust-version` from Cargo.toml so this job follows any MSRV bump.
       - name: Install the declared rust-version
@@ -98,6 +104,7 @@ jobs:
   cfg-guard:
     name: Control Flow Guard build
     runs-on: windows-latest
+    timeout-minutes: 30
     env:
       # Build the whole graph with Control Flow Guard so the process enforces CFG
       # and every indirect call is instrumented. Confirms CFG-aware hooking keeps
@@ -107,7 +114,7 @@ jobs:
       # enforce CFG after all.
       NEOHOOK_EXPECT_CFG: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup MSVC developer command prompt
         uses: ilammy/msvc-dev-cmd@v1
