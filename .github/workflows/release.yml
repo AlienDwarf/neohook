@@ -17,8 +17,9 @@ jobs:
   verify-version:
     name: Verify tag matches Cargo.toml
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check tag against Cargo.toml version
         shell: bash
@@ -32,52 +33,22 @@ jobs:
             exit 1
           fi
 
-  test:
-    name: Test (${{ matrix.target }})
+  # The same jobs as on main (lint, both targets, C examples, header, docs,
+  # MSRV, CFG), so a tag is never published on less than main was tested with.
+  ci:
+    name: CI
     needs: verify-version
-    runs-on: windows-latest
-    strategy:
-      matrix:
-        target: [x86_64-pc-windows-msvc, i686-pc-windows-msvc]
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup MSVC developer command prompt
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-
-      - name: Install target
-        run: |
-          rustup toolchain install stable --profile minimal
-          rustup target add ${{ matrix.target }}
-
-      - name: Rust Cache
-        uses: swatinem/rust-cache@v2
-        with:
-          key: release-${{ matrix.target }}
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Linting
-        run: cargo clippy --target ${{ matrix.target }} --all-targets --all-features --locked -- -D warnings
-
-      - name: Test
-        run: cargo test --target ${{ matrix.target }} --all-features --locked -- --test-threads=1
-
-      - name: Build release
-        run: cargo build --release --target ${{ matrix.target }} --locked
+    uses: ./.github/workflows/ci.yml
 
   publish:
     name: Publish Library
-    needs: [verify-version, test]
+    needs: [verify-version, ci]
     runs-on: windows-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust Toolchain
         uses: dtolnay/rust-toolchain@stable
