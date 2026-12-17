@@ -13,6 +13,8 @@ use std::fmt;
 
 mod alloc;
 pub mod api;
+#[cfg(feature = "patch-imports")]
+pub mod binary;
 pub mod cfg;
 mod code;
 mod delay;

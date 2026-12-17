@@ -25,6 +25,9 @@ doctest = false
 generate-headers = ["dep:cbindgen"]
 # Opt-in diagnostics from the commit path. Off by default
 debug-log = []
+# Edit a PE file's import table on disk so the loader pulls in an extra DLL
+# at the target's own next start, without touching a running process.
+patch-imports = []
 
 [dependencies]
 windows-sys = { version = "0.61.2", features = [
